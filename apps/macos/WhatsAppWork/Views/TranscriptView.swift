@@ -39,7 +39,8 @@ struct TranscriptView: View {
                             unreadBoundary: state.unreadBoundaries[chatJID],
                             fontSize: fontSize, rowPadding: rowPadding,
                             pageRenderVersion: state.selectedMessagePageRenderVersion,
-                            anchorRequest: state.anchorRequest)
+                            anchorRequest: state.anchorRequest,
+                            namesVersion: state.contactNamesVersion, ownJID: state.ownJID)
                 Divider()
                 ComposerBar(chatJID: chatJID)
             }
@@ -101,8 +102,8 @@ struct TranscriptView: View {
         .onChange(of: messages.count) { _, _ in recomputeNickColumn() }
         .onChange(of: state.contactNames) { _, _ in
             // Names landed after connect: nick text changes (and may get
-            // longer than the JID-sized column) — recompute width. This also
-            // re-evaluates row bodies, picking up the new labels/colors.
+            // longer than the JID-sized column) — recompute width. Rows pick
+            // up the new labels through MessageList's namesVersion.
             recomputeNickColumn()
         }
         .onChange(of: state.profileRequest) { _, req in
@@ -230,6 +231,11 @@ private struct MessageList: View, Equatable {
     var rowPadding: CGFloat
     var pageRenderVersion: UInt64
     var anchorRequest: UInt64
+    // Row labels (nick, colors, quotes, mentions) come from these. The List
+    // rebuilds rows only when a stored value here changes, so a rename that
+    // keeps the nick column width would otherwise never reach the rows.
+    var namesVersion: Int
+    var ownJID: String?
 
     @EnvironmentObject private var state: AppState
     @State private var loadingOlder = false
@@ -254,6 +260,7 @@ private struct MessageList: View, Equatable {
             && lhs.fontSize == rhs.fontSize && lhs.rowPadding == rhs.rowPadding
             && lhs.pageRenderVersion == rhs.pageRenderVersion
             && lhs.anchorRequest == rhs.anchorRequest
+            && lhs.namesVersion == rhs.namesVersion && lhs.ownJID == rhs.ownJID
     }
 
     /// "HH:mm" — seconds carried no scanning value and cost column width.
@@ -296,8 +303,6 @@ private struct MessageList: View, Equatable {
                                           timeColumn: timeColumnWidth, nickColumn: nickColumn,
                                           fontSize: fontSize, rowPadding: rowPadding,
                                           labels: MessageBubble.Labels(m, from: state),
-                                          image: state.mediaImages[m.id],
-                                          mediaBusy: state.mediaBusy.contains(m.id),
                                           actions: state,
                                           onJumpQuote: { id in jumpToMessage(id, proxy: proxy) })
                                 .equatable()
@@ -1290,9 +1295,6 @@ struct MessageBubble: View, Equatable {
     var fontSize: Double = 12.5
     var rowPadding: CGFloat = 0.5
     let labels: Labels
-    /// Decoded preview for visual media (nil until loaded).
-    var image: NSImage?
-    var mediaBusy = false
     /// Action target only: never read while rendering.
     let actions: AppState
     var onJumpQuote: (String) -> Void = { _ in }
@@ -1302,8 +1304,7 @@ struct MessageBubble: View, Equatable {
         lhs.message == rhs.message && lhs.highlighted == rhs.highlighted
             && lhs.timeColumn == rhs.timeColumn && lhs.nickColumn == rhs.nickColumn
             && lhs.fontSize == rhs.fontSize && lhs.rowPadding == rhs.rowPadding
-            && lhs.labels == rhs.labels && lhs.image === rhs.image
-            && lhs.mediaBusy == rhs.mediaBusy
+            && lhs.labels == rhs.labels
     }
 
     /// weechat-style table row: fixed right-aligned time column, fixed
@@ -1418,8 +1419,8 @@ struct MessageBubble: View, Equatable {
     @ViewBuilder
     private var mediaAttachment: some View {
         if let media = message.media, !message.revoked {
-            MediaBubble(message: message, media: media, image: image,
-                        busy: mediaBusy, actions: actions)
+            MediaBubble(message: message, media: media,
+                        previews: actions.mediaPreviews, actions: actions)
                 .frame(maxWidth: 220, maxHeight: 200, alignment: .leading)
                 .padding(.leading, 4)
         }
@@ -1543,18 +1544,21 @@ struct MessageBubble: View, Equatable {
 
 }
 
-/// Rendered inside MessageBubble's Equatable gate: the decoded image and the
-/// busy flag arrive as values, AppState only as an action target.
+/// Observes the preview store, not AppState: the List never rebuilds this row
+/// for a decode or a load starting (only for a Message change), and AppState
+/// traffic must not re-render it. AppState is an action target only.
 struct MediaBubble: View {
     let message: Message
     let media: MessageMedia
-    let image: NSImage?
-    let busy: Bool
+    @ObservedObject var previews: MediaPreviewStore
     let actions: AppState
 
     private var isVisualMedia: Bool {
         media.kind == "image" || media.kind == "sticker"
     }
+
+    private var image: NSImage? { previews.images[message.id] }
+    private var busy: Bool { previews.loading.contains(message.id) }
 
     var body: some View {
         Group {
