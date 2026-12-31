@@ -18,46 +18,87 @@ enum WAToken: Equatable {
     }
 }
 
+/// WhatsApp's own rules: a marker opens at a word boundary and hugs its text
+/// ("*bold*", not "2 * 3 * 4" or "snake_case_name"), closes on the same line,
+/// and never formats the inside of a link — a URL losing its underscores is a
+/// broken link. ``` fences may span lines.
 func parseWhatsApp(_ raw: String) -> [WAToken] {
     var tokens: [WAToken] = []
     let chars = Array(raw)
     var plain = ""
     var i = 0
+    /// Per marker: up to here a search found no closer. Repeated lone markers
+    /// would otherwise rescan the same line each time.
+    var noCloserBefore: [Character: Int] = [:]
 
     func flush() {
         if !plain.isEmpty { tokens.append(.plain(plain)); plain = "" }
     }
 
-    func take(delimiter: Character, kind: (String) -> WAToken) -> Bool {
-        // marker must open (not at end) and close before string end
-        guard i + 1 < chars.count else { return false }
-        var j = i + 1
-        var body = ""
-        while j < chars.count {
-            if chars[j] == delimiter {
-                if !body.isEmpty {
-                    flush()
-                    tokens.append(kind(body))
-                    i = j + 1
-                    return true
-                }
-                return false // empty ** → literal
-            }
-            body.append(chars[j])
+    func isWord(_ index: Int) -> Bool {
+        chars.indices.contains(index) && (chars[index].isLetter || chars[index].isNumber)
+    }
+
+    func hasPrefix(_ prefix: String, at index: Int) -> Bool {
+        var j = index
+        for c in prefix {
+            guard j < chars.count, chars[j].lowercased() == String(c) else { return false }
             j += 1
         }
+        return true
+    }
+
+    func take(_ marker: Character, _ kind: (String) -> WAToken) -> Bool {
+        guard !isWord(i - 1), i + 1 < chars.count,
+              !chars[i + 1].isWhitespace, chars[i + 1] != marker,
+              i >= noCloserBefore[marker, default: 0] else { return false }
+        var j = i + 2
+        while j < chars.count, !chars[j].isNewline {
+            if chars[j] == marker, !chars[j - 1].isWhitespace, !isWord(j + 1) {
+                flush()
+                tokens.append(kind(String(chars[(i + 1)..<j])))
+                i = j + 1
+                return true
+            }
+            j += 1
+        }
+        noCloserBefore[marker] = j
         return false // no closer → literal
+    }
+
+    func takeFence() -> Bool {
+        guard hasPrefix("```", at: i), i >= noCloserBefore["\n", default: 0] else { return false }
+        var j = i + 3
+        while j < chars.count {
+            if j > i + 3, hasPrefix("```", at: j) {
+                flush()
+                tokens.append(.mono(String(chars[(i + 3)..<j]).trimmingCharacters(in: .newlines)))
+                i = j + 3
+                return true
+            }
+            j += 1
+        }
+        noCloserBefore["\n"] = j
+        return false
     }
 
     while i < chars.count {
         let c = chars[i]
-        var handled = true
+        var handled = false
         switch c {
-        case "*": handled = take(delimiter: "*") { .bold($0) }
-        case "_": handled = take(delimiter: "_") { .italic($0) }
-        case "~": handled = take(delimiter: "~") { .strike($0) }
-        case "`": handled = take(delimiter: "`") { .mono($0) }
-        default: handled = false
+        case "*": handled = take("*") { .bold($0) }
+        case "_": handled = take("_") { .italic($0) }
+        case "~": handled = take("~") { .strike($0) }
+        case "`": handled = takeFence() || take("`") { .mono($0) }
+        case "h", "H":
+            if !isWord(i - 1), hasPrefix("http://", at: i) || hasPrefix("https://", at: i) {
+                while i < chars.count, !chars[i].isWhitespace {
+                    plain.append(chars[i])
+                    i += 1
+                }
+                handled = true
+            }
+        default: break
         }
         if handled { continue }
         plain.append(c)
@@ -65,6 +106,34 @@ func parseWhatsApp(_ raw: String) -> [WAToken] {
     }
     flush()
     return tokens
+}
+
+struct WAStyle: OptionSet {
+    let rawValue: Int
+    static let bold = WAStyle(rawValue: 1)
+    static let italic = WAStyle(rawValue: 2)
+    static let strike = WAStyle(rawValue: 4)
+    static let mono = WAStyle(rawValue: 8)
+}
+
+struct WARun: Equatable {
+    var text: String
+    var style: WAStyle
+}
+
+/// Formats combine ("*_both_*"): the inside of a marker is parsed again, code
+/// excepted. A marker's text holds no closer of its own kind, so this nests at
+/// most three deep.
+func styledWhatsAppRuns(_ raw: String, style: WAStyle = []) -> [WARun] {
+    parseWhatsApp(raw).flatMap { token -> [WARun] in
+        switch token {
+        case .plain(let s): return [WARun(text: s, style: style)]
+        case .mono(let s): return [WARun(text: s, style: style.union(.mono))]
+        case .bold(let s): return styledWhatsAppRuns(s, style: style.union(.bold))
+        case .italic(let s): return styledWhatsAppRuns(s, style: style.union(.italic))
+        case .strike(let s): return styledWhatsAppRuns(s, style: style.union(.strike))
+        }
+    }
 }
 
 /// Renders message body text with WhatsApp formatting and clickable links.
@@ -178,10 +247,11 @@ struct IRCLineText: View {
     }
 
     private var attributed: AttributedString {
-        // v11 key: adds kind/raw_kind — a placeholder row upgrades in place
-        // (same id, often still empty text) when its content arrives, and
-        // its label must not outlive the upgrade.
-        let key = "v11|\(fontSize)|\(message.forwarded ?? false)|\(message.id)|\(message.kind)|\(message.raw_kind ?? "")|\(message.text ?? "")|\(message.edited_ts ?? 0)|\(message.revoked ? 1 : 0)|\(message.reactions?.count ?? 0)|\(message.receipt_status ?? "")|\(namesVersion)"
+        // kind/raw_kind: a placeholder row upgrades in place (same id, often
+        // still empty text) when its content arrives, and its label must not
+        // outlive the upgrade. v12: marker rules, mention pairing and
+        // document captions changed.
+        let key = "v12|\(fontSize)|\(ownUserPart)|\(message.forwarded ?? false)|\(message.id)|\(message.kind)|\(message.raw_kind ?? "")|\(message.text ?? "")|\(message.edited_ts ?? 0)|\(message.revoked ? 1 : 0)|\(message.reactions?.count ?? 0)|\(message.receipt_status ?? "")|\(namesVersion)"
         if let hit = Self.cache[key] {
             return hit
         }
@@ -211,37 +281,49 @@ struct IRCLineText: View {
         return out
     }
 
-    /// Incoming mentions in LID groups arrive as raw numeric tokens in the
-    /// text ("@170000000000001", "@+254…") while MentionedJIDs carries the
-    /// real JIDs. Rewrite ONLY numeric tokens (paired in order with the
-    /// mention list) to the local name. Display labels that already follow
-    /// the "@" — including multi-word names — are left untouched: the old
-    /// space-delimited-token logic mangled them ("@Annie" → "@Annie Rose 👻"
-    /// and doubled the rest of the label).
+    /// Incoming mentions arrive as raw numeric tokens in the text
+    /// ("@170000000000001", "@254…") while MentionedJIDs carries the real
+    /// JIDs. Rewrite ONLY numeric tokens to the local name. Display labels
+    /// that already follow the "@" — including multi-word names — are left
+    /// untouched: the old space-delimited-token logic mangled them ("@Annie"
+    /// → "@Annie Rose 👻" and doubled the rest of the label).
     private func resolveMentionLabels() -> String? {
         guard let mentioned = message.mentioned_jids, !mentioned.isEmpty,
               let text = message.text, text.contains("@") else { return nil }
+        return Self.resolvingMentions(in: text, mentioned: mentioned) { names.nameFor($0) }
+    }
+
+    /// Pairs each numeric token with the mentioned JID carrying that number.
+    /// The list is not always in text order, and pairing by position alone
+    /// swapped names. Position decides only for the rest: the token has the
+    /// LID form while the list has the phone number.
+    static func resolvingMentions(in text: String, mentioned: [String],
+                                  name: (String) -> String) -> String? {
+        var tokens: [Range<String.Index>] = []
+        var search = text.startIndex
+        while let r = text.range(of: "@[0-9]{5,}", options: .regularExpression,
+                                 range: search..<text.endIndex) {
+            tokens.append(r)
+            search = r.upperBound
+        }
+        guard !tokens.isEmpty else { return nil }
+        let owners = tokens.map { token in
+            let number = text[token].dropFirst()
+            return mentioned.first { $0.prefix(while: { $0 != "@" && $0 != ":" }) == number }
+        }
+        var unpaired = mentioned.filter { jid in !owners.contains(jid) }[...]
         var out = ""
         var cursor = text.startIndex
-        var idx = 0
-        var matched = false
-        while let r = text.range(of: "@[0-9]{5,}", options: .regularExpression,
-                                 range: cursor..<text.endIndex) {
-            matched = true
-            let name = idx < mentioned.count ? names.nameFor(mentioned[idx]) : ""
-            idx += 1
-            out += text[cursor..<r.lowerBound]
-            let real = !name.isEmpty && !name.hasPrefix("+") && !name.hasPrefix("•••")
-            out += real ? "@" + name : String(text[r])
-            cursor = r.upperBound
+        for (token, owner) in zip(tokens, owners) {
+            let label = (owner ?? unpaired.popFirst()).map(name) ?? ""
+            out += text[cursor..<token.lowerBound]
+            let real = !label.isEmpty && !label.hasPrefix("+") && !label.hasPrefix("•••")
+            out += real ? "@" + label : String(text[token])
+            cursor = token.upperBound
         }
-        guard matched else { return nil }
         out += text[cursor...]
         return out == text ? nil : out
     }
-
-
-    private static let mentionRE = try? NSRegularExpression(pattern: "@[A-Za-z0-9_]{4,}")
 
     /// Splits a string into alternating non-link / link pieces; every URL the
     /// detector finds becomes clickable, even mid-sentence.
@@ -280,7 +362,7 @@ struct IRCLineText: View {
         }
         let ordered = needles.filter { $0.count > 1 }.sorted { $0.count > $1.count }
         guard !ordered.isEmpty else { return AttributedString(text) }
-        let escaped = needles.map { NSRegularExpression.escapedPattern(for: $0) }
+        let escaped = ordered.map { NSRegularExpression.escapedPattern(for: $0) }
             .joined(separator: "|")
         guard let re = try? NSRegularExpression(
             pattern: "(?<![\\w@])(\(escaped))(?![\\w])") else {
@@ -324,21 +406,11 @@ struct IRCLineText: View {
             mark.font = .system(size: fontSize - 1.5, weight: .semibold, design: .monospaced)
             out += mark
         }
-        for token in parseWhatsApp(bodyOverride ?? bodyText(message)) {
-            for (piece, url) in linkPieces(token.text) {
-                var segment = AttributedString(piece)
-                switch token {
-                case .plain: break
-                case .bold: segment.font = .system(size: fontSize, weight: .bold, design: .monospaced)
-                case .italic: segment.font = .system(size: fontSize, weight: .regular, design: .monospaced).italic()
-                case .strike: segment.strikethroughStyle = .single
-                case .mono:
-                    segment.font = .system(size: fontSize, design: .monospaced)
-                    // Inline code must be distinguishable from plain text
-                    // (both are monospaced here) — a flat wash, no card.
-                    segment.backgroundColor = Color.primary.opacity(0.07)
-                }
+        for part in styledWhatsAppRuns(bodyOverride ?? bodyText(message)) {
+            for (piece, url) in linkPieces(part.text) {
                 if let url {
+                    var segment = AttributedString(piece)
+                    applyFormat(part.style, to: &segment, fontSize: fontSize)
                     segment.link = MessageTextRenderer.routableLinkURL(url)
                     segment.foregroundColor = linkColor
                     segment.underlineStyle = .single
@@ -348,7 +420,7 @@ struct IRCLineText: View {
                     // mention-styled result, or bold/strike never rendered.
                     var styled = mentionStyled(piece, ownPart: ownPart,
                                                labels: mentionLabels, fontSize: fontSize)
-                    applyFormat(token, to: &styled, fontSize: fontSize)
+                    applyFormat(part.style, to: &styled, fontSize: fontSize)
                     out += styled
                 }
             }
@@ -396,16 +468,17 @@ struct IRCLineText: View {
         return run
     }
 
-    /// Token format applied on top of mention-styled runs (fix companion).
-    private static func applyFormat(_ token: WAToken, to s: inout AttributedString, fontSize: Double) {
-        switch token {
-        case .plain: break
-        case .bold: s.font = .system(size: fontSize, weight: .bold, design: .monospaced)
-        case .italic: s.font = .system(size: fontSize, weight: .regular, design: .monospaced).italic()
-        case .strike:
-            s.strikethroughStyle = .single
-        case .mono:
-            s.font = .system(size: fontSize, design: .monospaced)
+    /// Text format applied on top of mention-styled runs (fix companion).
+    private static func applyFormat(_ style: WAStyle, to s: inout AttributedString, fontSize: Double) {
+        if !style.isDisjoint(with: [.bold, .italic, .mono]) {
+            let font = Font.system(size: fontSize, weight: style.contains(.bold) ? .bold : .regular,
+                                   design: .monospaced)
+            s.font = style.contains(.italic) ? font.italic() : font
+        }
+        if style.contains(.strike) { s.strikethroughStyle = .single }
+        if style.contains(.mono) {
+            // Inline code must be distinguishable from plain text
+            // (both are monospaced here) — a flat wash, no card.
             s.backgroundColor = Color.primary.opacity(0.07)
         }
     }
@@ -423,7 +496,12 @@ struct IRCLineText: View {
         switch m.kind {
         case "image", "video":
             return (m.text ?? "").trimmingCharacters(in: .whitespaces)
-        case "audio", "sticker", "document":
+        case "document":
+            // Some clients repeat the file name as the caption; the media
+            // button already shows it.
+            let caption = (m.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return caption == m.media?.filename ? "" : caption
+        case "audio", "sticker":
             return ""
         default: return m.text ?? ""
         }

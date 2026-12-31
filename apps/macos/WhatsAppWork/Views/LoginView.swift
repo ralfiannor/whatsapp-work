@@ -33,10 +33,9 @@ struct LoginView: View {
                         .buttonStyle(.borderedProminent)
                 }
                 if state.connectionState != "linking" {
-                    // Escape hatch for a poisoned device row (outdated
-                    // client, temporary ban): logging out wipes it. Showing
-                    // it only while "connected" hid it exactly when a dead
-                    // device class needs it most.
+                    // Escape hatch for a session that cannot connect:
+                    // logging out wipes it. Showing it only while
+                    // "connected" hid it exactly when it is needed most.
                     Button("Log Out…") { state.confirmingLogout = true }
                         .buttonStyle(.bordered)
                         .help("Unlink this device and wipe local data")
@@ -44,7 +43,9 @@ struct LoginView: View {
             }
 
             if let p = state.syncProgress {
-                ProgressView(value: p) { Text("Syncing history… \(Int(p))%") }
+                ProgressView(value: min(max(p, 0), 100), total: 100) {
+                    Text("Syncing history… \(Int(p))%")
+                }
                     .frame(width: 240)
             }
         }

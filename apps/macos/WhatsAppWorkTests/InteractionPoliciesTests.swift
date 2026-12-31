@@ -21,8 +21,50 @@ final class InteractionPoliciesTests: XCTestCase {
         dispatcher.perform(.copy)
         dispatcher.perform(.paste)
         dispatcher.perform(.pasteAndMatchStyle)
+        dispatcher.perform(.selectAll)
 
-        XCTAssertEqual(selectors, ["cut:", "copy:", "paste:", "pasteAsPlainText:"])
+        XCTAssertEqual(selectors, ["cut:", "copy:", "paste:", "pasteAsPlainText:", "selectAll:"])
+    }
+
+    func testNextUnreadVisitsEveryUnreadChatAndWraps() {
+        func chat(_ jid: String, unread: Int) -> Chat {
+            Chat(jid: jid, kind: "direct", display_name: jid, last_message_ts: 1, last_preview: nil,
+                 unread_count: unread, mentioned_unread: 0, is_pinned: false, is_muted: false)
+        }
+        let chats = [chat("a", unread: 1), chat("b", unread: 0), chat("c", unread: 2), chat("d", unread: 4)]
+        var visited: [String] = []
+        var selected: String?
+        for _ in 0..<4 { // opening a chat with ⌘J leaves it unread
+            selected = NextUnreadPolicy.next(in: chats, after: selected)?.jid
+            visited.append(selected ?? "-")
+        }
+        XCTAssertEqual(visited, ["a", "c", "d", "a"])
+        XCTAssertEqual(NextUnreadPolicy.next(in: chats, after: "elsewhere")?.jid, "a")
+        XCTAssertNil(NextUnreadPolicy.next(in: [chat("b", unread: 0)], after: "b"))
+        XCTAssertNil(NextUnreadPolicy.next(in: [], after: nil))
+    }
+
+    func testUnreadBoundaryStaysOnItsRowWhileMoreArrive() {
+        let chat = "a@s.whatsapp.net"
+        let rows = (1...6).map { message(id: Int64($0), chat: chat, text: "\($0)") }
+        let captured = UnreadBoundaryPolicy.refresh(
+            existing: nil, liveUnreadCount: 2, messages: Array(rows[..<4]))
+        XCTAssertEqual(captured, UnreadBoundary(rowID: 3, count: 2))
+
+        XCTAssertEqual(
+            UnreadBoundaryPolicy.refresh(existing: captured, liveUnreadCount: 4, messages: rows),
+            UnreadBoundary(rowID: 3, count: 4))
+        XCTAssertEqual(
+            UnreadBoundaryPolicy.refresh(existing: captured, liveUnreadCount: 0, messages: rows),
+            captured, "acknowledged, then more history loaded")
+    }
+
+    func testRestoredWindowIsShrunkBeforeItIsPlaced() {
+        let screen = NSRect(x: 0, y: 40, width: 1280, height: 720)
+        let tall = AppDelegate.clampedFrame(NSRect(x: 3000, y: 0, width: 1000, height: 1400), to: screen)
+        XCTAssertTrue(screen.contains(tall), "\(tall) must fit \(screen)")
+        let normal = AppDelegate.clampedFrame(NSRect(x: 3000, y: 0, width: 900, height: 560), to: screen)
+        XCTAssertEqual(normal, NSRect(x: 60, y: 140, width: 900, height: 560))
     }
 
     func testReplyStoreRejectsCrossChatTargetsAndRestoresPerChatReply() {

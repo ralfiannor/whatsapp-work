@@ -216,8 +216,13 @@ struct ChatListView: View {
             state.openNotes()
             return .handled
         }
-        state.markSelectionBrowsing()
-        state.selectedChat = state.chats[next].jid
+        let jid = state.chats[next].jid
+        // At the end of the list nothing changes, and a leftover mark would
+        // swallow the next click's read.
+        if state.selectedChat != jid {
+            state.markSelectionBrowsing()
+            state.selectedChat = jid
+        }
         return .handled
     }
 }
@@ -236,6 +241,9 @@ struct ChatRow: View, Equatable {
     let nickKey: String
     let focusMode: Bool
     let isWork: Bool
+    /// Mute state when the row was built. A timed mute ends without any
+    /// change to the chat, so `==` on the chat alone kept the bell crossed.
+    let muted: Bool
     /// Start of the current day: flips the time column from "HH:mm" to a
     /// date at midnight without any change to the chat itself.
     let today: Date
@@ -250,6 +258,7 @@ struct ChatRow: View, Equatable {
         self.nickKey = nickKey
         focusMode = focus
         isWork = (c.is_work ?? false) || (c.is_starred ?? false)
+        muted = c.isMuted()
         self.today = today
         self.actions = actions
     }
@@ -257,7 +266,7 @@ struct ChatRow: View, Equatable {
     static func == (lhs: ChatRow, rhs: ChatRow) -> Bool {
         lhs.chatData == rhs.chatData && lhs.focusMode == rhs.focusMode
             && lhs.preview == rhs.preview && lhs.nickKey == rhs.nickKey
-            && lhs.today == rhs.today
+            && lhs.today == rhs.today && lhs.muted == rhs.muted
     }
 
     var body: some View {
@@ -274,6 +283,8 @@ struct ChatRow: View, Equatable {
         var parts = [(chatData.kind == "group" ? "Group " : "") + chatTitle]
         if chatData.unread_count > 0 { parts.append("\(chatData.unread_count) unread") }
         if chatData.mentioned_unread > 0 { parts.append("\(chatData.mentioned_unread) unread mentions") }
+        if chatData.is_pinned { parts.append("pinned") }
+        if muted { parts.append("muted") }
         if chatData.is_starred == true { parts.append("starred") }
         if chatData.is_work == true { parts.append("work") }
         if focusMode && !isWork { parts.append("muted in Focus Mode") }
@@ -289,6 +300,19 @@ struct ChatRow: View, Equatable {
         Group {
             Button("Mark Read") { Task { await actions.commitRead(chat, source: .mouse) } }
             Divider()
+            Button(chatData.is_pinned ? "Unpin" : "Pin") {
+                Task { await actions.setChatPinned(chat, pinned: !chatData.is_pinned) }
+            }
+            if muted {
+                Button("Unmute") { Task { await actions.setChatMuted(chat, muted: false) } }
+            } else {
+                Menu("Mute") {
+                    Button("For 8 Hours") { mute(for: 8 * 3600) }
+                    Button("For 1 Week") { mute(for: 7 * 24 * 3600) }
+                    Button("Always") { Task { await actions.setChatMuted(chat, muted: true) } }
+                }
+            }
+            Divider()
             Button((chatData.is_starred ?? false) ? "Unstar" : "Star as Work Contact") {
                 Task { await actions.setChatStarred(chat, starred: !(chatData.is_starred ?? false)) }
             }
@@ -301,6 +325,11 @@ struct ChatRow: View, Equatable {
                 Button("Copy wa.me Link") { actions.copyWaMeLink(forChat: chat) }
             }
         }
+    }
+
+    private func mute(for duration: TimeInterval) {
+        let until = Date().addingTimeInterval(duration)
+        Task { await actions.setChatMuted(chat, muted: true, until: until) }
     }
 
     private var chatTitle: String {
@@ -317,6 +346,12 @@ struct ChatRow: View, Equatable {
                     .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(chatData.kind == "group" ? .primary : IRCPalette.nickColor(nickKey))
                     .lineLimit(1)
+                if chatData.is_pinned {
+                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary)
+                }
+                if muted {
+                    Image(systemName: "bell.slash.fill").font(.caption2).foregroundStyle(.secondary)
+                }
                 if chatData.is_starred == true {
                     Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
                 }

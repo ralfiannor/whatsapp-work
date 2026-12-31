@@ -5,10 +5,10 @@ import XCTest
 /// into (chat digits, prefill text); everything else is not ours.
 final class WhatsAppLinkParsingTests: XCTestCase {
     func testWaMePathFormWithText() throws {
-        let url = try XCTUnwrap(URL(string: "https://wa.me/6285172277259?text=vote%2052831206"))
+        let url = try XCTUnwrap(URL(string: "https://wa.me/6285000000001?text=vote%2012345678"))
         let parsed = AppState.parseWhatsAppChatLink(url)
-        XCTAssertEqual(parsed?.digits, "6285172277259")
-        XCTAssertEqual(parsed?.text, "vote 52831206")
+        XCTAssertEqual(parsed?.digits, "6285000000001")
+        XCTAssertEqual(parsed?.text, "vote 12345678")
     }
 
     func testWaMePathFormWithoutText() throws {
@@ -19,9 +19,9 @@ final class WhatsAppLinkParsingTests: XCTestCase {
     }
 
     func testCustomSchemeSendForm() throws {
-        let url = try XCTUnwrap(URL(string: "whatsapp://send?phone=6285172277259&text=hi%20there"))
+        let url = try XCTUnwrap(URL(string: "whatsapp://send?phone=6285000000001&text=hi%20there"))
         let parsed = AppState.parseWhatsAppChatLink(url)
-        XCTAssertEqual(parsed?.digits, "6285172277259")
+        XCTAssertEqual(parsed?.digits, "6285000000001")
         XCTAssertEqual(parsed?.text, "hi there")
     }
 
@@ -43,7 +43,7 @@ final class WhatsAppLinkParsingTests: XCTestCase {
     }
 
     func testPlainExternalURLIsNotOurs() throws {
-        let url = try XCTUnwrap(URL(string: "https://example.com/6285172277259"))
+        let url = try XCTUnwrap(URL(string: "https://example.com/6285000000001"))
         XCTAssertNil(AppState.parseWhatsAppChatLink(url))
     }
 
@@ -55,13 +55,13 @@ final class WhatsAppLinkParsingTests: XCTestCase {
 
 final class RoutableLinkRewriteTests: XCTestCase {
     func testWhatsAppChatLinkRewrittenToOwnScheme() throws {
-        let url = try XCTUnwrap(URL(string: "https://wa.me/6285172277259?text=vote%2052831206"))
+        let url = try XCTUnwrap(URL(string: "https://wa.me/6285000000001?text=vote%2012345678"))
         let wrapped = MessageTextRenderer.routableLinkURL(url)
         XCTAssertEqual(wrapped.scheme, "whatsappwork")
         // Round-trips through the parser (this is the path a click takes).
         let parsed = AppState.parseWhatsAppChatLink(wrapped)
-        XCTAssertEqual(parsed?.digits, "6285172277259")
-        XCTAssertEqual(parsed?.text, "vote 52831206")
+        XCTAssertEqual(parsed?.digits, "6285000000001")
+        XCTAssertEqual(parsed?.text, "vote 12345678")
     }
 
     func testWrappedLinkKeepsPlusAsSpace() throws {

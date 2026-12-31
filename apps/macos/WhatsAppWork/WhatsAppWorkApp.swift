@@ -50,6 +50,10 @@ struct WhatsAppWorkApp: App {
                     .keyboardShortcut("v", modifiers: .command)
                 Button("Paste and Match Style") { responderActions.perform(.pasteAndMatchStyle) }
                     .keyboardShortcut("v", modifiers: [.command, .option, .shift])
+                // Replacing the group also removed the system's Select All,
+                // so ⌘A did nothing in the search and note fields.
+                Button("Select All") { responderActions.perform(.selectAll) }
+                    .keyboardShortcut("a", modifiers: .command)
             }
             CommandGroup(after: .newItem) {
                 Button("Refresh Chats") { Task { await state.refreshChats() } }
@@ -150,15 +154,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let barelyVisible = visible < 100 // < ~100 pt of the window on any screen
             let offMain = forceMainScreen && !main.intersects(frame)
             guard barelyVisible || offMain else { continue }
-            var next = frame
-            next.origin.x = main.minX + 60
-            next.origin.y = main.maxY - frame.height - 60
-            if next.width > main.width || next.height > main.height {
-                next.size = NSSize(width: min(frame.width, main.width - 40),
-                                   height: min(frame.height, main.height - 40))
-            }
-            window.setFrame(next, display: true)
+            window.setFrame(clampedFrame(frame, to: main), display: true)
         }
+    }
+
+    /// `frame` moved near the top left of `main`, shrunk first when it does
+    /// not fit: placing it by its old height pushed a too-tall window's
+    /// bottom edge below the screen.
+    static func clampedFrame(_ frame: NSRect, to main: NSRect) -> NSRect {
+        let size = NSSize(width: min(frame.width, main.width - 40),
+                          height: min(frame.height, main.height - 40))
+        let inset = NSSize(width: min(60, main.width - size.width),
+                           height: min(60, main.height - size.height))
+        return NSRect(x: main.minX + inset.width,
+                      y: main.maxY - size.height - inset.height,
+                      width: size.width, height: size.height)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -176,9 +186,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        let messageID = response.notification.request.identifier
-        Task { @MainActor in
-            await AppDelegate.state?.openChat(fromNotification: messageID)
+        let info = response.notification.request.content.userInfo
+        if let chat = info[AppState.notificationChatKey] as? String {
+            Task { @MainActor in
+                await AppDelegate.state?.openChat(fromNotification: chat)
+            }
         }
         completionHandler()
     }
@@ -264,8 +276,12 @@ struct ConnectionBanner: View {
                 banner("Restarting the WhatsApp core…", color: .orange)
             default:
                 switch state.connectionState {
-                case "connecting", "offline":
-                    banner("Reconnecting…", color: .orange)
+                case "connecting", "offline", "logged_out":
+                    if let notice = state.connectionNotice {
+                        banner(notice, color: .red)
+                    } else if state.connectionState != "logged_out" {
+                        banner("Reconnecting…", color: .orange)
+                    }
                 case "linking":
                     banner("Waiting for QR scan…", color: .blue)
                 default:

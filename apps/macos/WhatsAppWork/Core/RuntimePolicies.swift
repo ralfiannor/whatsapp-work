@@ -374,7 +374,8 @@ final class AppRuntimeClient {
         String,
         String,
         String,
-        (id: String, sender: String)?
+        (id: String, sender: String)?,
+        [String]
     ) async throws -> Message
     typealias SendText = @MainActor (
         String,
@@ -395,6 +396,8 @@ final class AppRuntimeClient {
     private let sendMediaOperation: SendMedia
     private let connectEventsOperation: ConnectEvents
     private let disconnectEventsOperation: @MainActor () async -> Void
+    /// Waits out an `EventBatcher` window; fakes do not wait.
+    let eventSleep: @MainActor (TimeInterval) async -> Void
 
     init(
         api: APIClient? = nil,
@@ -410,13 +413,15 @@ final class AppRuntimeClient {
         markRead: @escaping @MainActor (String, Bool) async throws -> Void = { _, _ in
             throw URLError(.unsupportedURL)
         },
-        sendMedia: @escaping SendMedia = { _, _, _, _, _, _ in
+        sendMedia: @escaping SendMedia = { _, _, _, _, _, _, _ in
             throw URLError(.unsupportedURL)
         },
         connectEvents: @escaping ConnectEvents,
-        disconnectEvents: @escaping @MainActor () async -> Void
+        disconnectEvents: @escaping @MainActor () async -> Void,
+        eventSleep: @escaping @MainActor (TimeInterval) async -> Void = { _ in }
     ) {
         self.api = api
+        self.eventSleep = eventSleep
         sessionInfoOperation = sessionInfo
         chatsOperation = chats
         contactsOperation = contacts
@@ -450,14 +455,15 @@ final class AppRuntimeClient {
                 )
             },
             markRead: { chat, sendReceipt in try await api.markRead(chat: chat, sendReceipt: sendReceipt) },
-            sendMedia: { chat, data, mime, filename, caption, replyTo in
+            sendMedia: { chat, data, mime, filename, caption, replyTo, mentionedJIDs in
                 try await api.sendMedia(
                     chat: chat,
                     data: data,
                     mime: mime,
                     filename: filename,
                     caption: caption,
-                    replyTo: replyTo
+                    replyTo: replyTo,
+                    mentionedJIDs: mentionedJIDs
                 )
             },
             connectEvents: { onEvent, onHeartbeat, onDisconnect, onGap in
@@ -468,7 +474,8 @@ final class AppRuntimeClient {
                     onGap: onGap
                 )
             },
-            disconnectEvents: { await api.disconnectEvents() }
+            disconnectEvents: { await api.disconnectEvents() },
+            eventSleep: { try? await Task.sleep(for: .seconds($0)) }
         )
     }
 
@@ -486,8 +493,9 @@ final class AppRuntimeClient {
     func markRead(chat: String, sendReceipt: Bool) async throws { try await markReadOperation(chat, sendReceipt) }
     func sendMedia(chat: String, data: Data, mime: String, filename: String,
                    caption: String,
-                   replyTo: (id: String, sender: String)?) async throws -> Message {
-        try await sendMediaOperation(chat, data, mime, filename, caption, replyTo)
+                   replyTo: (id: String, sender: String)?,
+                   mentionedJIDs: [String] = []) async throws -> Message {
+        try await sendMediaOperation(chat, data, mime, filename, caption, replyTo, mentionedJIDs)
     }
 
     func connectEvents(onEvent: @escaping (CoreEvent) -> Void,
@@ -498,6 +506,58 @@ final class AppRuntimeClient {
     }
 
     func disconnectEvents() async { await disconnectEventsOperation() }
+}
+
+/// Collects the events of one socket so that what arrives together is applied
+/// in one main-actor turn, in order. Every turn that changes state costs a
+/// full view update, and one received message is already two events
+/// (message.received, chat.updated); after a reconnect hundreds come at once.
+@MainActor
+final class EventBatcher {
+    /// One frame: enough for the events of a single message.
+    static let quietDelay: TimeInterval = 0.016
+    /// Minimum distance between two batches while events keep coming.
+    static let burstInterval: TimeInterval = 0.25
+
+    private let sleep: @MainActor (TimeInterval) async -> Void
+    private let now: @MainActor () -> Date
+    private let apply: @MainActor ([CoreEvent]) -> Void
+    private var queue: [CoreEvent] = []
+    private var flushTask: Task<Void, Never>?
+    private var lastFlush = Date.distantPast
+
+    init(sleep: @escaping @MainActor (TimeInterval) async -> Void,
+         now: @escaping @MainActor () -> Date = { Date() },
+         apply: @escaping @MainActor ([CoreEvent]) -> Void) {
+        self.sleep = sleep
+        self.now = now
+        self.apply = apply
+    }
+
+    func add(_ event: CoreEvent) {
+        queue.append(event)
+        guard flushTask == nil else { return }
+        // Clamped: the wall clock can jump.
+        let sinceLast = max(0, now().timeIntervalSince(lastFlush))
+        let delay = max(Self.quietDelay, Self.burstInterval - sinceLast)
+        flushTask = Task { [weak self, sleep] in
+            await sleep(delay)
+            guard !Task.isCancelled else { return }
+            self?.flush()
+        }
+    }
+
+    /// Applies what is waiting now: before the socket goes away, or before a
+    /// request whose answer is compared with the events seen so far.
+    func flush() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !queue.isEmpty else { return }
+        let events = queue
+        queue = []
+        lastFlush = now()
+        apply(events)
+    }
 }
 
 /// Owns the one authoritative refresh task for an API client. AppState

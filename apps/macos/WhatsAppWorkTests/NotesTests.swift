@@ -58,6 +58,23 @@ final class NoteMarkdownTests: XCTestCase {
         XCTAssertNil(NoteMarkdown.togglingTask(in: source, line: 9))
     }
 
+    func testWindowsLineEndingsSplitLikeAnyOther() {
+        let source = "Title\r\n- [ ] a\r\n- [x] b"
+        XCTAssertEqual(NoteMarkdown.blocks(source), [
+            .paragraph("Title"),
+            .listItem(depth: 0, marker: .task(done: false), text: "a", line: 1),
+            .listItem(depth: 0, marker: .task(done: true), text: "b", line: 2),
+        ])
+        XCTAssertEqual(NoteMarkdown.togglingTask(in: source, line: 1), "Title\r\n- [x] a\r\n- [x] b")
+        XCTAssertEqual(NoteMarkdown.title(of: source), "Title")
+        XCTAssertEqual(NoteMarkdown.preview(of: source), "a")
+    }
+
+    func testToggleFlipsTheMarkerNotABoxInTheText() {
+        XCTAssertEqual(NoteMarkdown.togglingTask(in: "- [X] turned [x] into done", line: 0),
+                       "- [ ] turned [x] into done")
+    }
+
     func testTitleAndPreviewStripMarkdown() {
         let body = "\n## **Weekly** sync\n\n- [ ] send `report`\n"
         XCTAssertEqual(NoteMarkdown.title(of: body), "Weekly sync")

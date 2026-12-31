@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 import XCTest
 @testable import WhatsAppWork
 
@@ -111,9 +112,9 @@ final class RuntimePoliciesTests: XCTestCase {
         XCTAssertEqual(loads, 1)
 
         await clock.advance(45)
-        XCTAssertEqual(loads, 2)
+        await waitUntil { loads == 2 }
         await clock.advance(180)
-        XCTAssertEqual(loads, 3)
+        await waitUntil { loads == 3 }
     }
 
     @MainActor
@@ -2755,6 +2756,38 @@ final class RuntimePoliciesTests: XCTestCase {
         XCTAssertNil(state.messagesByChat[muted.jid])
     }
 
+    func testTimedMuteEndsAtItsDeadlineWithoutAnEvent() {
+        var chat = runtimeChat("muted@s.whatsapp.net", muted: true)
+        XCTAssertTrue(chat.isMuted(), "no deadline (older core): the flag decides")
+        chat.muted_until = 1_000
+        XCTAssertTrue(chat.isMuted(at: Date(timeIntervalSince1970: 999)))
+        XCTAssertFalse(chat.isMuted(at: Date(timeIntervalSince1970: 1_000)))
+    }
+
+    @MainActor
+    func testPinnedChatsSortAboveNewerOnesAndUnpinRestoresRecency() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client)
+        let originalFocusMode = state.focusMode
+        defer { state.focusMode = originalFocusMode }
+        state.focusMode = false
+        let initial = state.startConnectionRefresh(.initial, client: client)
+        await endpoints.waitForChatRequests(1)
+        var old = runtimeChat("old@s.whatsapp.net")
+        old.is_pinned = true
+        var new = runtimeChat("new@s.whatsapp.net")
+        new.last_message_ts = 2
+        endpoints.completeChat(0, with: [new, old])
+        await initial.value
+        XCTAssertEqual(state.chats.map(\.jid), [old.jid, new.jid])
+
+        old.is_pinned = false
+        endpoints.emitEvent(.chatUpdated(old))
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(state.chats.map(\.jid), [new.jid, old.jid])
+    }
+
     @MainActor
     func testProductionBadgeSinkRunsForSuccessfulRefreshReadFocusFilterAndClearOnly() async {
         let endpoints = RuntimeEndpointProbe()
@@ -2855,9 +2888,11 @@ final class RuntimePoliciesTests: XCTestCase {
         XCTAssertEqual(badge.labels.count, 1)
 
         endpoints.emitEvent(.chatUpdated(runtimeChat(message.chat_jid, unread: 2)))
+        await waitUntil { badge.labels.count == 2 }
+        endpoints.emitEvent(.chatUpdated(runtimeChat(message.chat_jid, unread: 3)))
         endpoints.emitEvent(.chatRemoved(message.chat_jid))
         await waitUntil { badge.labels.count == 3 }
-        XCTAssertEqual(badge.labels, ["1", "2", nil])
+        XCTAssertEqual(badge.labels, ["1", "2", nil], "events of one batch count once")
     }
 
     @MainActor
@@ -4094,7 +4129,7 @@ final class RuntimePoliciesTests: XCTestCase {
         let responseMessage = runtimeMessage(
             id: 42,
             chat: "origin@s.whatsapp.net",
-            text: "caption & details",
+            text: "caption & details; C++",
             media: true
         )
         let transport = MediaCaptureURLProtocol.state
@@ -4114,7 +4149,7 @@ final class RuntimePoliciesTests: XCTestCase {
             data: body,
             mime: "application/x-test-binary",
             filename: "report one?.bin",
-            caption: "caption & details",
+            caption: "caption & details; C++",
             replyTo: (id: "quoted/id", sender: "sender+reply@s.whatsapp.net")
         )
 
@@ -4134,11 +4169,14 @@ final class RuntimePoliciesTests: XCTestCase {
             } ?? []
         )
         XCTAssertEqual(queryItems, [
-            "caption": "caption & details",
+            "caption": "caption & details; C++",
             "filename": "report one?.bin",
             "reply_id": "quoted/id",
             "reply_sender": "sender+reply@s.whatsapp.net",
         ])
+        let query = try XCTUnwrap(request.url.query(percentEncoded: true))
+        XCTAssertFalse(query.contains("+") || query.contains(";"),
+                       "the core reads + as a space and drops a parameter with a bare ;")
         XCTAssertEqual(request.body, body, "media bytes must stay raw, not base64 encoded")
         XCTAssertEqual(request.contentType, "application/x-test-binary")
         XCTAssertEqual(request.authorization, "Bearer transport-secret")
@@ -4206,6 +4244,483 @@ final class RuntimePoliciesTests: XCTestCase {
 
 }
 
+/// Runtime behavior that only showed up in day-to-day use: missed events,
+/// core restarts, filters, and retries.
+@MainActor
+final class RuntimeStateRegressionTests: XCTestCase {
+    private let chat = "254700000001@s.whatsapp.net"
+
+    private func rows(_ ids: ClosedRange<Int64>) -> [Message] {
+        ids.map { runtimeMessage(id: $0, chat: chat, text: "row \($0)", timestamp: $0) }
+    }
+
+    // MARK: transcript window
+
+    func testUpdateOlderThanTheLoadedWindowIsNotInserted() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client, dockBadgeSink: { _ in })
+        await openEvents(state, client, endpoints)
+        state.messagesByChat[chat] = rows(100...103)
+
+        var edited = rows(101...101)[0]
+        edited.text = "edited"
+        endpoints.emitEvent(.messageUpdated(runtimeMessage(id: 5, chat: chat, text: "old", timestamp: 5)))
+        endpoints.emitEvent(.messageUpdated(edited))
+        await settle { state.messagesByChat[self.chat]?[1].text == "edited" }
+
+        XCTAssertEqual(state.messagesByChat[chat]?.map(\.id), [100, 101, 102, 103],
+                       "a lone old row would become the paging cursor and hide everything between")
+    }
+
+    func testMediaProgressKeepsAnEditBufferedInTheSameWindow() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client, dockBadgeSink: { _ in })
+        await openEvents(state, client, endpoints)
+        var original = runtimeMessage(id: 7, chat: chat, text: "before", media: true)
+        original.media?.state = "not_downloaded"
+        state.messagesByChat[chat] = [original]
+
+        var edited = runtimeMessage(id: 7, chat: chat, text: "after", media: true)
+        edited.edited_ts = 9
+        var media = edited.media!
+        media.state = "downloaded"
+        endpoints.emitEvent(.messageUpdated(edited))
+        endpoints.emitEvent(.mediaUpdated(rowid: 7, chat: chat, media: media))
+        await settle { state.messagesByChat[self.chat]?.first?.media?.state == "downloaded" }
+
+        XCTAssertEqual(state.messagesByChat[chat]?.first?.text, "after")
+    }
+
+    func testReconnectKeepsOlderPagesOnlyWhileTheNewPageConnects() async {
+        for (page, expected) in [
+            (rows(51...61), Array(1...61)),       // nothing missed
+            (rows(80...90), Array(80...90)),      // 61…79 are unknown: no hidden hole
+        ] {
+            let endpoints = RuntimeEndpointProbe()
+            let client = makeAppRuntimeClient(endpoints)
+            let state = AppState(runtimeClient: client, dockBadgeSink: { _ in })
+            state.selectedChat = chat
+            state.messagesByChat[chat] = rows(1...60)
+            endpoints.messagePages[chat] = page.reversed()
+            state.cancelForUnavailableSidecar()
+            state.installRuntimeClient(client)
+            // A live row arrives before the refresh does.
+            let refresh = state.startConnectionRefresh(.reconnect, client: client)
+            await endpoints.waitForChatRequests(1)
+            endpoints.emitEvent(.messageReceived(page.last!))
+            await waitUntil { state.messagesByChat[self.chat]?.last?.id == page.last?.id }
+            endpoints.completeChat(0, with: [])
+            await refresh.value
+
+            XCTAssertEqual(state.messagesByChat[chat]?.map(\.id), expected.map(Int64.init))
+        }
+    }
+
+    func testJumpInsideALoadedChatStillAnnouncesItsAnchor() async {
+        let endpoints = RuntimeEndpointProbe()
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        endpoints.messagePages[chat] = rows(1...3).reversed()
+        await state.previewChat(chat)
+        let before = state.anchorRequest
+
+        await state.previewChat(chat, anchorMessageID: "m2")
+
+        XCTAssertEqual(state.messagesByChat[chat]?.count, 3, "the page changes nothing")
+        XCTAssertEqual(state.anchorRequest, before + 1)
+    }
+
+    // MARK: sending
+
+    func testCoreRestartKeepsUnsentTextAndDropsItOnceItTurnsOutSent() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.blockTextSend = true
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in },
+                             pendingMessageTimestamp: { 100 })
+        state.selectedChat = chat
+        state.messagesByChat[chat] = rows(1...2)
+        let sends = [Task { await state.send("went out", in: chat) }]
+        await endpoints.waitForTextRequests(1)
+        let second = Task { await state.send("never left", in: chat) }
+        await endpoints.waitForTextRequests(2)
+
+        state.cancelForUnavailableSidecar()
+        endpoints.completeText(0, completion: .failure)
+        endpoints.completeText(1, completion: .failure)
+        for send in sends + [second] { await send.value }
+
+        let replacement = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(replacement)
+        state.installRuntimeClient(client)
+        XCTAssertEqual(state.messagesByChat[chat]?.filter { $0.id < 0 }.map(\.receipt_status),
+                       ["failed", "failed"])
+
+        // The old core stored the first message before it died.
+        replacement.messagePages[chat] = [
+            runtimeMessage(id: 3, chat: chat, text: "went out", fromMe: true, timestamp: 99),
+        ] + rows(1...2).reversed()
+        await state.previewChat(chat)
+
+        XCTAssertEqual(state.messagesByChat[chat]?.map(\.text), ["row 1", "row 2", "went out", "never left"])
+        XCTAssertEqual(state.messagesByChat[chat]?.last?.receipt_status, "failed")
+
+        // The same text sent much later is another message: Retry stays.
+        replacement.messagePages[chat]?.insert(
+            runtimeMessage(id: 4, chat: chat, text: "never left", fromMe: true, timestamp: 5_000), at: 0)
+        await state.previewChat(chat)
+        XCTAssertEqual(state.messagesByChat[chat]?.filter { $0.text == "never left" }.count, 2)
+    }
+
+    func testComposerIsToldWhenNoCoreCanTakeTheMessage() {
+        let state = AppState(dockBadgeSink: { _ in })
+        XCTAssertFalse(state.acceptsSend())
+        XCTAssertEqual(state.toast, "The WhatsApp core isn't running — nothing was sent")
+        let running = AppState(runtimeClient: makeAppRuntimeClient(RuntimeEndpointProbe()), dockBadgeSink: { _ in })
+        XCTAssertTrue(running.acceptsSend())
+    }
+
+    func testRetryStillMentionsAfterAnotherMessageWentOut() async {
+        let group = "120363000000000001@g.us"
+        var sent: [[String]] = []
+        var fail = true
+        let endpoints = RuntimeEndpointProbe()
+        let client = AppRuntimeClient(
+            sessionInfo: { try await endpoints.sessionInfo() },
+            chats: { try await endpoints.chats(filter: $0) },
+            contacts: { [] },
+            startLink: {},
+            logout: {},
+            messages: { try await endpoints.messages(chat: $0) },
+            sendText: { chat, text, _, mentioned in
+                sent.append(mentioned)
+                if fail { throw RuntimeEndpointFailure.failed }
+                return runtimeMessage(id: Int64(sent.count), chat: chat, text: text, fromMe: true)
+            },
+            connectEvents: { _, _, _, _ in },
+            disconnectEvents: {}
+        )
+        let state = AppState(runtimeClient: client, dockBadgeSink: { _ in })
+        await state.previewChat(group)
+        state.setMentionTarget(chat, label: "Ann", for: group)
+        await state.send("@Ann see this", in: group)
+        fail = false
+        await state.send("something else", in: group) // clears the composer's targets
+        guard let failed = state.messagesByChat[group]?.first(where: { $0.receipt_status == "failed" }) else {
+            return XCTFail("the failed row is gone")
+        }
+
+        await state.retrySend(failed)
+
+        XCTAssertEqual(sent, [[chat], [], [chat]])
+    }
+
+    // MARK: chat list
+
+    func testReadOnThePhoneWhileOfflineClearsTheBadge() async {
+        let endpoints = RuntimeEndpointProbe()
+        let badge = DockBadgeProbe()
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { badge.record($0) })
+        let originalFocusMode = state.focusMode
+        defer { state.focusMode = originalFocusMode }
+        state.focusMode = false
+        state.chats = [runtimeChat(chat, unread: 3)]
+
+        let refresh = Task { await state.refreshChats() }
+        await endpoints.waitForChatRequests(1)
+        endpoints.completeChat(0, with: [runtimeChat(chat, unread: 0)])
+        _ = await refresh.value
+
+        XCTAssertEqual(state.chats.first?.unread_count, 0)
+        XCTAssertEqual(badge.labels.last, .some(nil))
+    }
+
+    func testChatPageRequestedBeforeAReadCannotUndoIt() async {
+        let endpoints = RuntimeEndpointProbe()
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        state.chats = [runtimeChat(chat, unread: 3)]
+
+        let refresh = Task { await state.refreshChats() }
+        await endpoints.waitForChatRequests(1)
+        await state.commitRead(chat, source: .mouse)
+        endpoints.completeChat(0, with: [runtimeChat(chat, unread: 3)])
+        _ = await refresh.value
+
+        XCTAssertEqual(state.chats.first?.unread_count, 0)
+        XCTAssertEqual(state.serverChats[chat]?.unread_count, 3, "first page: nothing newer was known")
+    }
+
+    func testUnreadDividerMovesOnAfterItWasRead() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client, dockBadgeSink: { _ in })
+        await openEvents(state, client, endpoints)
+        state.chats = [runtimeChat(chat, unread: 2)]
+        endpoints.messagePages[chat] = rows(1...4).reversed()
+        await state.open(chat, source: .mouse)
+        XCTAssertEqual(state.unreadBoundaries[chat], UnreadBoundary(rowID: 3, count: 2))
+
+        endpoints.emitEvent(.messageReceived(rows(5...5)[0]))
+        endpoints.emitEvent(.chatUpdated(runtimeChat(chat, unread: 1)))
+        await waitUntil { state.chats.first?.unread_count == 1 }
+        await state.commitRead(chat, source: .transcriptFocus)
+
+        XCTAssertEqual(state.unreadBoundaries[chat], UnreadBoundary(rowID: 5, count: 1))
+    }
+
+    func testLogoutLearnedFromRESTClearsTheOldAccount() async {
+        let endpoints = RuntimeEndpointProbe()
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        await state.refreshSession(includeChats: false)
+        XCTAssertEqual(state.ownJIDValue, "self@s.whatsapp.net")
+        XCTAssertEqual(state.screen, .main)
+        state.chats = [runtimeChat(chat)]
+        state.messagesByChat[chat] = rows(1...2)
+
+        endpoints.session = SessionInfo(state: "logged_out")
+        await state.refreshSession(includeChats: false)
+
+        XCTAssertEqual(state.screen, .login)
+        XCTAssertTrue(state.chats.isEmpty)
+        XCTAssertTrue(state.messagesByChat.isEmpty)
+        XCTAssertNil(state.ownJIDValue)
+    }
+
+    // MARK: notifications
+
+    func testNotificationsKnowChatsTheListDoesNotShow() async {
+        var posted: [UNNotificationRequest] = []
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client, dockBadgeSink: { _ in },
+                             notificationSink: { posted.append($0) })
+        let originalFocusMode = state.focusMode
+        defer { state.focusMode = originalFocusMode }
+        state.focusMode = false
+        await openEvents(state, client, endpoints)
+        // Muted, and hidden by the Unread filter.
+        endpoints.emitEvent(.chatUpdated(runtimeChat(chat, muted: true)))
+        await waitUntil { !state.chats.isEmpty }
+        state.chatFilter = "unread"
+        state.chats = []
+        endpoints.emitEvent(.messageReceived(rows(1...1)[0]))
+        await waitUntil { !state.chats.isEmpty }
+        XCTAssertTrue(posted.isEmpty, "a muted chat never notifies")
+
+        // First message of an unknown chat: name and flags follow.
+        let unknown = "6285000000001@s.whatsapp.net"
+        endpoints.emitEvent(.messageReceived(runtimeMessage(id: 2, chat: unknown, text: "hello")))
+        await waitUntil { state.chats.contains { $0.jid == unknown } }
+        XCTAssertTrue(posted.isEmpty)
+        endpoints.emitEvent(.chatUpdated(Chat(
+            jid: unknown, kind: "direct", display_name: "Sample AC Service", last_message_ts: 2,
+            last_preview: "hello", unread_count: 1, mentioned_unread: 0,
+            is_pinned: false, is_muted: false)))
+        await waitUntil { posted.count == 1 }
+
+        XCTAssertEqual(posted.first?.content.title, "Sample AC Service")
+        XCTAssertEqual(posted.first?.content.body, "hello")
+        XCTAssertEqual(posted.first?.content.userInfo[AppState.notificationChatKey] as? String, unknown)
+    }
+
+    // MARK: event batches
+
+    func testEventsThatArriveTogetherAreAppliedOnceInOrder() async {
+        var clock = Date(timeIntervalSince1970: 1_000)
+        var sleeps: [TimeInterval] = []
+        var gate: CheckedContinuation<Void, Never>?
+        var batches: [[String]] = []
+        let batcher = EventBatcher(sleep: { delay in
+            sleeps.append(delay)
+            await withCheckedContinuation { gate = $0 }
+        }, now: { clock }, apply: { events in
+            batches.append(events.map { event in
+                if case .chatRemoved(let jid, _) = event { return jid }
+                return "?"
+            })
+        })
+        func release() async {
+            await waitUntil { gate != nil }
+            gate?.resume()
+            gate = nil
+        }
+
+        batcher.add(.chatRemoved("a"))
+        batcher.add(.chatRemoved("b"))
+        await release()
+        await waitUntil { batches.count == 1 }
+        clock.addTimeInterval(0.05)
+        batcher.add(.chatRemoved("c")) // the burst goes on
+        await waitUntil { sleeps.count == 2 }
+        batcher.add(.chatRemoved("d"))
+        batcher.flush() // the socket closed
+        XCTAssertEqual(batches, [["a", "b"], ["c", "d"]])
+        await release()
+        clock.addTimeInterval(60)
+        batcher.add(.chatRemoved("e")) // quiet again
+        await release()
+        await waitUntil { batches.count == 3 }
+
+        XCTAssertEqual(batches.last, ["e"])
+        XCTAssertEqual(sleeps.count, 3)
+        XCTAssertEqual(sleeps[0], EventBatcher.quietDelay)
+        XCTAssertEqual(sleeps[1], EventBatcher.burstInterval - 0.05, accuracy: 0.001)
+        XCTAssertEqual(sleeps[2], EventBatcher.quietDelay)
+    }
+
+    /// A backlog delivered after a reconnect: 300 messages in 40 chats next to
+    /// 950 loaded ones. Every main-actor turn that touches the list costs a
+    /// full view update on top of the work measured here.
+    func testMessageBacklogIsAppliedInFewTurns() async {
+        let endpoints = RuntimeEndpointProbe()
+        let badge = DockBadgeProbe() // called once per applied batch
+        let client = makeAppRuntimeClient(endpoints, eventSleep: { try? await Task.sleep(for: .seconds($0)) })
+        let state = AppState(runtimeClient: client, dockBadgeSink: { badge.record($0) },
+                             notificationSink: { _ in })
+        let originalFocusMode = state.focusMode
+        defer { state.focusMode = originalFocusMode }
+        state.focusMode = false
+        await openEvents(state, client, endpoints)
+        func jid(_ i: Int) -> String { String(format: "2547%08d@s.whatsapp.net", i) }
+        state.chats = (0..<950).map { runtimeChat(jid($0)) }
+        badge.reset()
+
+        let start = ContinuousClock.now
+        for i in 0..<300 {
+            let chat = jid(i % 40)
+            endpoints.emitEvent(.messageReceived(runtimeMessage(
+                id: Int64(i + 1), chat: chat, text: "m", timestamp: Int64(1_000 + i))))
+            endpoints.emitEvent(.chatUpdated(Chat(
+                jid: chat, kind: "direct", display_name: chat, last_message_ts: Int64(1_000 + i),
+                last_preview: "m", unread_count: i / 40 + 1, mentioned_unread: 0,
+                is_pinned: false, is_muted: false)))
+        }
+        await settle { state.chats.reduce(0) { $0 + $1.unread_count } == 300 }
+        print("EVENT_BACKLOG events=600 turns=\(badge.labels.count) elapsed=\(start.duration(to: .now))")
+
+        XCTAssertLessThanOrEqual(badge.labels.count, 5)
+        XCTAssertEqual(badge.labels.last, "300")
+        XCTAssertEqual(state.chats.first?.jid, jid(299 % 40), "newest first")
+    }
+
+    func testCaptionMentionsReachTheMembers() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client, attachmentLoad: { _, _ in Data([1]) })
+        let group = "120363000000000001@g.us", member = "254700000001@s.whatsapp.net"
+        state.chatMembers[group] = [APIClient.GroupMember(
+            jid: member, display_name: "Sample Contact", role: "member", lid: nil)]
+        state.mentionTargetStore[group] = [member: "Sample Contact"]
+
+        let photo = URL(fileURLWithPath: "/photo.png")
+        let second = await state.sendAttachment(url: photo, caption: "", in: group)
+        let first = await state.sendAttachment(url: photo, caption: "for @Sample Contact", in: group)
+
+        XCTAssertTrue(first && second)
+        XCTAssertEqual(endpoints.mediaRequests.map(\.mentionedJIDs), [[], [member]])
+        XCTAssertEqual(endpoints.mediaRequests.last?.caption, "for @254700000001")
+        XCTAssertEqual(state.mentionTargetStore[group], [:], "used up by the caption")
+    }
+
+    func testFoldedChatStaysOpenUnderItsPhoneJID() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client)
+        await openEvents(state, client, endpoints)
+        let phone = "254700000001@s.whatsapp.net", lid = "999000111222333@lid"
+        state.chats = [runtimeChat(lid)]
+        state.selectedChat = lid
+        state.draftStore[lid] = "half a sentence"
+
+        endpoints.emitEvent(.chatRemoved(lid, mergedInto: phone))
+        endpoints.emitEvent(.chatUpdated(runtimeChat(phone)))
+        await settle { state.chats.map(\.jid) == [phone] }
+
+        XCTAssertEqual(state.selectedChat, phone)
+        XCTAssertEqual(state.draftStore[phone], "half a sentence")
+        XCTAssertNil(state.draftStore[lid])
+    }
+
+    func testRefusalNoticeFollowsTheConnection() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client)
+        await openEvents(state, client, endpoints)
+        endpoints.emitEvent(.connectionChanged(state: "offline", reason: "temporary ban", notice: "Banned until noon."))
+        await settle { state.connectionNotice == "Banned until noon." }
+        endpoints.emitEvent(.connectionChanged(state: "connected", reason: nil))
+        await settle { state.connectionState == "connected" }
+        XCTAssertNil(state.connectionNotice)
+    }
+
+    func testLogoutClearsDeliveredNotifications() async {
+        let client = makeAppRuntimeClient(RuntimeEndpointProbe())
+        var cleared = 0
+        let state = AppState(runtimeClient: client, clearNotifications: { cleared += 1 })
+        await state.logout(restartSidecar: {})
+        XCTAssertEqual(cleared, 1)
+    }
+
+    // MARK: sidecar
+
+    func testCoreThatDiesAfterReadyBacksOffUntilSomeoneRestartsIt() async {
+        let lifecycle = SidecarLifecycleProbe()
+        let sidecar = makeLifecycleTestSidecar(lifecycle, assertions: SleepAssertionProbe())
+        sidecar.start()
+        for (index, delay) in [1.0, 2.0, 4.0].enumerated() {
+            await spawned(index + 1, lifecycle)
+            let restart = expectation(description: "restart after \(delay) s")
+            // 2 s is also the lock-release grace period; nothing uses it here.
+            lifecycle.expectSchedule(after: delay, count: 1, restart)
+            crashAfterReady(lifecycle.process(at: index))
+            await fulfillment(of: [restart], timeout: 2)
+            lifecycle.fire(after: delay, occurrence: 0)
+        }
+        await spawned(4, lifecycle)
+
+        sidecar.restartNow()
+        await spawned(5, lifecycle)
+        let fresh = expectation(description: "a requested restart starts over")
+        lifecycle.expectSchedule(after: 1, count: 2, fresh)
+        crashAfterReady(lifecycle.process(at: 4))
+        await fulfillment(of: [fresh], timeout: 2)
+        sidecar.stopBlocking()
+    }
+
+    private func spawned(_ count: Int, _ lifecycle: SidecarLifecycleProbe) async {
+        let process = expectation(description: "process \(count)")
+        let timeout = expectation(description: "timeout \(count)")
+        lifecycle.expectProcess(count, process)
+        lifecycle.expectSchedule(after: 90, count: count, timeout)
+        await fulfillment(of: [process, timeout], timeout: 2)
+    }
+
+    private func crashAfterReady(_ process: FakeSidecarProcess) {
+        process.emitQueuedStdout(#"{"event":"ready","port":1111,"token":"t","pid":1,"version":"v"}"# + "\n")
+        process.emitTermination(code: 1)
+    }
+
+    // MARK: helpers
+
+    /// Runs one refresh so the state listens to `endpoints`' events.
+    private func openEvents(_ state: AppState, _ client: AppRuntimeClient,
+                            _ endpoints: RuntimeEndpointProbe) async {
+        let refresh = state.startConnectionRefresh(.reconnect, client: client)
+        await endpoints.waitForChatRequests(1)
+        endpoints.completeChat(0, with: [])
+        await refresh.value
+    }
+
+    /// Row updates are coalesced over ~120 ms.
+    private func settle(_ condition: @escaping @MainActor () -> Bool) async {
+        for _ in 0..<200 {
+            if condition() { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("timed out waiting for the coalesced update")
+    }
+}
+
 private enum FakeSocketError: Error {
     case finished
     case sendFailed
@@ -4243,6 +4758,7 @@ private struct RuntimeMediaRequest: Equatable {
     let caption: String
     let replyID: String?
     let replySender: String?
+    let mentionedJIDs: [String]
 }
 
 private struct RuntimeTextRequest: Equatable {
@@ -4502,7 +5018,7 @@ private enum RuntimeEndpointFailure: Error {
 
 @MainActor
 private final class RuntimeEndpointProbe {
-    var session = SessionInfo(state: "connected", account: "self@s.whatsapp.net", qr: nil, sync: nil)
+    var session = SessionInfo(state: "connected", account: "self@s.whatsapp.net")
     var contacts = [Contact(jid: "1@s.whatsapp.net", full_name: "One", push_name: nil, business_name: nil)]
     var messagePages: [String: [Message]] = [:]
     var blockStartLink = false
@@ -4589,7 +5105,8 @@ private final class RuntimeEndpointProbe {
     }
 
     func sendMedia(chat: String, data: Data, mime: String, filename: String,
-                   caption: String, replyTo: (id: String, sender: String)?) async throws -> Message {
+                   caption: String, replyTo: (id: String, sender: String)?,
+                   mentionedJIDs: [String]) async throws -> Message {
         calls.append("sendMedia:\(chat)")
         let index = mediaRequests.count
         mediaRequests.append(RuntimeMediaRequest(
@@ -4599,7 +5116,8 @@ private final class RuntimeEndpointProbe {
             filename: filename,
             caption: caption,
             replyID: replyTo?.id,
-            replySender: replyTo?.sender
+            replySender: replyTo?.sender,
+            mentionedJIDs: mentionedJIDs
         ))
         guard blockMediaSend else {
             return runtimeMessage(id: Int64(index + 1), chat: chat, text: caption, media: true)
@@ -4731,7 +5249,11 @@ private final class RuntimeEndpointProbe {
 }
 
 @MainActor
-private func makeAppRuntimeClient(_ endpoints: RuntimeEndpointProbe, api: APIClient? = nil) -> AppRuntimeClient {
+private func makeAppRuntimeClient(
+    _ endpoints: RuntimeEndpointProbe,
+    api: APIClient? = nil,
+    eventSleep: @escaping @MainActor (TimeInterval) async -> Void = { _ in }
+) -> AppRuntimeClient {
     AppRuntimeClient(
         api: api,
         sessionInfo: { try await endpoints.sessionInfo() },
@@ -4744,14 +5266,15 @@ private func makeAppRuntimeClient(_ endpoints: RuntimeEndpointProbe, api: APICli
             try await endpoints.sendText(chat: chat, text: text)
         },
         markRead: { chat, sendReceipt in try await endpoints.markRead(chat: chat, sendReceipt: sendReceipt) },
-        sendMedia: { chat, data, mime, filename, caption, replyTo in
+        sendMedia: { chat, data, mime, filename, caption, replyTo, mentionedJIDs in
             try await endpoints.sendMedia(
                 chat: chat,
                 data: data,
                 mime: mime,
                 filename: filename,
                 caption: caption,
-                replyTo: replyTo
+                replyTo: replyTo,
+                mentionedJIDs: mentionedJIDs
             )
         },
         connectEvents: { onEvent, onHeartbeat, onDisconnect, onGap in
@@ -4762,7 +5285,8 @@ private func makeAppRuntimeClient(_ endpoints: RuntimeEndpointProbe, api: APICli
                 onGap: onGap
             )
         },
-        disconnectEvents: { await endpoints.disconnectEvents() }
+        disconnectEvents: { await endpoints.disconnectEvents() },
+        eventSleep: eventSleep
     )
 }
 

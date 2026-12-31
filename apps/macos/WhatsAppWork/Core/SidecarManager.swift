@@ -280,6 +280,8 @@ final class SidecarManager: ObservableObject {
         queue.async { [weak self] in
             guard let self else { return }
             self.desiredRunning = true
+            // Someone asked for this one: start over with the full budget.
+            self.restartAttempts = 0
             self.terminateProcess()
             self.spawn(restart: true)
         }
@@ -456,7 +458,9 @@ final class SidecarManager: ObservableObject {
         else { return }
         DispatchQueue.main.async { self.handshake = hs } // @Published: main only
         process?.stopReading()
-        restartAttempts = 0
+        // The attempt counter is NOT cleared here: a core that reaches READY
+        // and then dies would respawn every second forever, with no backoff
+        // and no cap. armStableReset clears it once the core has stayed up.
         setPhase(.running(version: hs.version))
         armStableReset(processID: processID, generation: generation)
     }

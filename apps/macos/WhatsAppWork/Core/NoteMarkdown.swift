@@ -113,8 +113,11 @@ enum NoteMarkdown {
         guard lines.indices.contains(line),
               let item = listItem(lines[line]),
               case .task(let done) = item.marker else { return nil }
+        // The marker is the earliest box on the line: the item's own text
+        // may contain another one ("- [X] renamed [x] to done").
         let boxes = done ? ["[x]", "[X]"] : ["[ ]"]
-        guard let range = boxes.lazy.compactMap({ lines[line].range(of: $0) }).first else { return nil }
+        guard let range = boxes.compactMap({ lines[line].range(of: $0) })
+            .min(by: { $0.lowerBound < $1.lowerBound }) else { return nil }
         lines[line].replaceSubrange(range, with: done ? "[ ]" : "[x]")
         return lines.joined(separator: "\n")
     }
@@ -142,14 +145,18 @@ enum NoteMarkdown {
     // MARK: - parsing helpers
 
     /// Shared by `blocks` and `togglingTask`: both must agree on line numbers.
+    /// Splits on scalars, not Characters: "\r\n" is ONE Character, so text
+    /// pasted from Windows came back as a single line.
     private static func sourceLines(_ source: String) -> [String] {
-        source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        source.unicodeScalars
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String($0) }
     }
 
     private static func summaryLines(_ body: String) -> [String] {
         var out: [String] = []
-        for raw in body.split(separator: "\n", omittingEmptySubsequences: true) {
-            let plain = plainText(String(raw))
+        for raw in sourceLines(body) {
+            let plain = plainText(raw.hasSuffix("\r") ? String(raw.dropLast()) : raw)
             if !plain.isEmpty { out.append(plain) }
             if out.count == 2 { break }
         }

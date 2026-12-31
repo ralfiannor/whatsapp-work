@@ -287,7 +287,7 @@ private func makeRuntimeClient(
     messages: @escaping @MainActor (String) async throws -> MessagesResponse
 ) -> AppRuntimeClient {
     AppRuntimeClient(
-        sessionInfo: { SessionInfo(state: "connected", account: nil, qr: nil, sync: nil) },
+        sessionInfo: { SessionInfo(state: "connected") },
         chats: { _ in ChatsResponse(chats: [], next_cursor: nil) },
         contacts: { [] },
         startLink: {},
