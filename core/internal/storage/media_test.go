@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -108,8 +109,12 @@ func TestMediaEvictionCandidatesAndBatchClear(t *testing.T) {
 		t.Fatalf("victims = %+v, want oldest 4+5 bytes", victims)
 	}
 	ids := []int64{victims[0].MessageRowID, victims[1].MessageRowID}
-	if err := st.ClearDownloadedMedia(ctx, ids); err != nil {
+	cleared, err := st.ClearDownloadedMedia(ctx, ids)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Equal(cleared, ids) {
+		t.Fatalf("cleared = %v, want %v", cleared, ids)
 	}
 	for _, id := range ids {
 		row, err := st.GetMedia(ctx, id)

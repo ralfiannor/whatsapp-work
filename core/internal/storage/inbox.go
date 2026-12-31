@@ -22,6 +22,10 @@ func (s *Store) SetMessageDone(ctx context.Context, rowID int64, done bool) erro
 	return s.upsertLocalState(ctx, rowID, func(set *localStateSet) {
 		set.done, set.doneSet = &done, true
 		set.doneAt, set.doneAtSet = doneAt, true
+		// Done settles a snooze, as SetChatDone does: a leftover deadline
+		// would keep a reopened item hidden.
+		var none int64
+		set.snoozed, set.snoozedSet = &none, true
 	})
 }
 
@@ -157,16 +161,20 @@ func (s *Store) upsertLocalState(ctx context.Context, rowID int64, patch func(*l
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO local_message_state (message_id, done, snoozed_until, starred, priority, done_at)
-		VALUES (?, ?, ?, ?, 0, ?)
+		SELECT id, ?, ?, ?, 0, ? FROM messages WHERE id = ?
 		ON CONFLICT (message_id) DO UPDATE SET
 			done = excluded.done,
 			snoozed_until = excluded.snoozed_until,
 			starred = excluded.starred,
 			done_at = excluded.done_at`,
-		rowID, done, nullableInt(snoozed), starred, nullableNullInt(doneAt)); err != nil {
+		done, nullableInt(snoozed), starred, nullableNullInt(doneAt), rowID)
+	if err != nil {
 		return fmt.Errorf("storage: local state write: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
 	}
 	return tx.Commit()
 }
@@ -195,7 +203,7 @@ const inboxEligible = `(m.has_mention = 1 OR c.kind != 'group' OR c.is_work = 1)
 // openInboxItemTx gives a live incoming message its pending local-state row
 // when it is an inbox item. Idempotent: an existing row (done, snoozed,
 // starred) keeps its state.
-func openInboxItemTx(ctx context.Context, tx *sql.Tx, rowID int64) error {
+func openInboxItemTx(ctx context.Context, tx querier, rowID int64) error {
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO local_message_state (message_id, done, snoozed_until, starred, priority)
 		SELECT m.id, 0, NULL, 0, 0
@@ -206,6 +214,46 @@ func openInboxItemTx(ctx context.Context, tx *sql.Tx, rowID int64) error {
 	}
 	return nil
 }
+
+// inboxQuery reads one conversation row per chat: group the pending items
+// first, then read the names and the text of the newest item only. Window
+// functions carried every pending row's text through two sorts for the same
+// result.
+//
+// The key orders by (timestamp, id). It is the query's single MAX, so
+// SQLite takes the bare m.id from the row that holds it.
+//
+// Driven from the PENDING local-state rows (CROSS JOIN so the planner
+// cannot reorder it back to a full messages scan — done lives in
+// another table, so no messages index can filter it). Cost scales with
+// pending items, not total history: the old shape scanned every
+// message row (~230 ms at 256k) on every /inbox refetch.
+const inboxQuery = `
+	WITH pending AS MATERIALIZED (
+		SELECT m.id AS newest, COUNT(*) AS cnt, SUM(m.has_mention) AS mentions,
+		       MAX(m.timestamp * 1073741824 + m.id) AS newest_key
+		FROM local_message_state ls
+		CROSS JOIN messages m ON m.id = ls.message_id
+		JOIN chats c ON c.jid = m.chat_jid
+		WHERE ls.done = 0
+		  AND (ls.snoozed_until IS NULL OR ls.snoozed_until <= ?)
+		  AND (c.snoozed_until IS NULL OR c.snoozed_until <= ?)
+		  AND m.from_me = 0
+		  AND m.source = 'live'
+		  AND m.revoked = 0
+		  AND m.kind != 'system'
+		  AND `+inboxEligible+`
+		GROUP BY m.chat_jid
+		ORDER BY newest_key DESC
+		LIMIT ?
+	)
+	SELECT m.chat_jid, c.display_name, c.kind, c.is_work, c.is_starred,
+	       m.id, m.message_id, m.sender_jid, m.timestamp, m.kind, m.text,
+	       p.cnt, p.mentions
+	FROM pending p
+	CROSS JOIN messages m ON m.id = p.newest
+	JOIN chats c ON c.jid = m.chat_jid
+	ORDER BY p.newest_key DESC`
 
 // Inbox returns the actionable work inbox at instant nowTS as CONVERSATIONS:
 // for each chat with pending items (live, incoming, not done, snooze lapsed
@@ -233,40 +281,7 @@ func (s *Store) Inbox(ctx context.Context, nowTS int64, limit int) (*core.Inbox,
 		DoneRecent:   []core.InboxItem{},
 	}
 
-	// One conversation row per chat: window functions rank the newest
-	// pending item and aggregate the rest in the same scan.
-	//
-	// Driven from the PENDING local-state rows (CROSS JOIN so the planner
-	// cannot reorder it back to a full messages scan — done lives in
-	// another table, so no messages index can filter it). Cost scales with
-	// pending items, not total history: the old shape scanned every
-	// message row (~230 ms at 256k) on every /inbox refetch.
-	rows, err := s.r.QueryContext(ctx, `
-		SELECT j.chat_jid, j.display_name, j.chat_kind, j.is_work, j.is_starred,
-		       j.id, j.message_id, j.sender_jid, j.timestamp, j.msg_kind, j.text,
-		       j.cnt, j.anym
-		FROM (
-			SELECT m.chat_jid, c.display_name, c.kind AS chat_kind, c.is_work, c.is_starred,
-			       m.id, m.message_id, m.sender_jid, m.timestamp, m.kind AS msg_kind, m.text,
-			       m.has_mention,
-			       COUNT(*)   OVER (PARTITION BY m.chat_jid) AS cnt,
-			       MAX(m.has_mention) OVER (PARTITION BY m.chat_jid) AS anym,
-			       ROW_NUMBER() OVER (PARTITION BY m.chat_jid ORDER BY m.timestamp DESC, m.id DESC) AS rn
-			FROM local_message_state ls
-			CROSS JOIN messages m ON m.id = ls.message_id
-			JOIN chats c ON c.jid = m.chat_jid
-			WHERE ls.done = 0
-			  AND (ls.snoozed_until IS NULL OR ls.snoozed_until <= ?)
-			  AND (c.snoozed_until IS NULL OR c.snoozed_until <= ?)
-			  AND m.from_me = 0
-			  AND m.source = 'live'
-			  AND m.revoked = 0
-			  AND m.kind != 'system'
-			  AND `+inboxEligible+`
-		) j
-		WHERE j.rn = 1
-		ORDER BY j.timestamp DESC
-		LIMIT ?`, nowTS, nowTS, limit)
+	rows, err := s.r.QueryContext(ctx, inboxQuery, nowTS, nowTS, limit)
 	if err != nil {
 		return nil, fmt.Errorf("storage: inbox: %w", err)
 	}
@@ -275,18 +290,18 @@ func (s *Store) Inbox(ctx context.Context, nowTS int64, limit int) (*core.Inbox,
 	for rows.Next() {
 		var conv core.InboxConversation
 		var kind, msgKind string
-		var work, star, anym int
+		var work, star, mentions int
 		if err := rows.Scan(&conv.ChatJID, &conv.ChatName, &kind, &work, &star,
 			&conv.LastRowID, &conv.LastMessageID, &conv.LastSenderJID,
 			&conv.LastTimestamp, &msgKind, &conv.LastText,
-			&conv.Count, &anym); err != nil {
+			&conv.Count, &mentions); err != nil {
 			return nil, err
 		}
 		conv.Kind = kind
 		conv.IsWork = work != 0
 		conv.IsStarred = star != 0
 		conv.LastKind = msgKind
-		conv.HasMention = anym != 0
+		conv.HasMention = mentions != 0
 		switch {
 		case conv.HasMention:
 			out.Mentions = append(out.Mentions, conv)
@@ -403,11 +418,12 @@ func (s *Store) SetChatDone(ctx context.Context, jid string, done bool) error {
 		LEFT JOIN local_message_state ls ON ls.message_id = m.id
 		WHERE m.chat_jid = ? AND m.from_me = 0 AND m.source = 'live'
 		  AND m.revoked = 0 AND m.kind != 'system' AND `+inboxEligible+`
+		  AND COALESCE(ls.done, 0) != ?
 		ON CONFLICT (message_id) DO UPDATE SET
 			done = excluded.done,
 			done_at = excluded.done_at,
 			snoozed_until = NULL`,
-		done, doneAt, jid); err != nil {
+		done, doneAt, jid, done); err != nil {
 		return fmt.Errorf("storage: chat done: %w", err)
 	}
 	return tx.Commit()

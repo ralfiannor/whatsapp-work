@@ -3,6 +3,7 @@ package whatsapp
 import (
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -21,6 +22,11 @@ import (
 // kind=unsupported, never error — ingest must survive anything the protocol
 // sends (docs/architecture.md R11).
 func Normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[string]string) (core.Incoming, error) {
+	return normalize(withOwnLIDs(myJIDs, lidToPN), evt, source, lidToPN)
+}
+
+// normalize is Normalize for a caller that already added the own LIDs.
+func normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[string]string) (core.Incoming, error) {
 	ignore := core.Incoming{Kind: core.IncomingIgnore}
 	if evt == nil || evt.Message == nil || evt.Info.ID == "" {
 		return ignore, nil
@@ -29,7 +35,6 @@ func Normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 	if !ok {
 		return ignore, nil
 	}
-	myJIDs = withOwnLIDs(myJIDs, lidToPN)
 	msg := evt.Message
 
 	// Control-plane messages first.
@@ -42,7 +47,12 @@ func Normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 			// is canonical (phone form), so map it or the revoke matches 0
 			// rows and silently no-ops. AD-suffixed forms
 			// ("user:9@lid") must be stripped before the map lookup.
-			part := participantOr(target, m.SenderJID)
+			part := m.SenderJID
+			if evt.Info.Chat.Server == types.GroupServer {
+				// Only group admins delete for others; in a direct chat the
+				// sender of the revoke is the author, whatever the key says.
+				part = participantOr(target, part)
+			}
 			if p, err := types.ParseJID(part); err == nil && !p.IsEmpty() {
 				part = p.ToNonAD().String()
 			}
@@ -66,12 +76,13 @@ func Normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 			em := m
 			em.MessageID = target.GetID() // edits target the original stanza id
 			em.Kind = core.KindText
-			em.Text = textOf(edited)
+			text, ci := editedContent(edited)
+			em.Text = truncateRunes(text, maxTextRunes)
 			// An edit replaces the payload — its forwarding marker wins,
 			// but never drop a flag the outer stanza carried.
 			em.Forwarded = isForwarded(edited) || em.Forwarded
 			em.EditedTS = m.Timestamp
-			fillReply(edited.GetExtendedTextMessage().GetContextInfo(), &em, myJIDs)
+			fillReply(ci, &em, myJIDs)
 			return core.Incoming{Kind: core.IncomingEdit, Message: em}, nil
 		default:
 			return ignore, nil // app-state sync noise, ephemeral settings, …
@@ -91,10 +102,10 @@ func Normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 		}, nil
 	}
 
-	// Sender-key distribution envelopes precede the real message; storing
-	// them creates noise rows ("not synced") that never gain content.
-	if msg.GetSenderKeyDistributionMessage() != nil ||
-		msg.GetFastRatchetKeySenderKeyDistributionMessage() != nil {
+	// Add-ons act on another message; as rows of their own they would count as
+	// unread and reach the inbox.
+	if msg.GetPollUpdateMessage() != nil || msg.GetPinInChatMessage() != nil ||
+		msg.GetKeepInChatMessage() != nil || msg.GetEncReactionMessage() != nil {
 		return ignore, nil
 	}
 
@@ -134,8 +145,11 @@ func Normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 			int64(x.GetFileLength()), x.GetFileSHA256(), x.GetFileEncSHA256(), x.GetMediaKey(),
 			int(x.GetWidth()), int(x.GetHeight()), 0, "")
 		pm, ci = x, x.GetContextInfo()
-	case msg.GetVideoMessage() != nil:
+	case msg.GetVideoMessage() != nil, msg.GetPtvMessage() != nil:
 		x := msg.GetVideoMessage()
+		if x == nil {
+			x = msg.GetPtvMessage() // round video note
+		}
 		m.Kind, m.Text = core.KindVideo, x.GetCaption()
 		md = mediaMeta("video", x.GetURL(), x.GetDirectPath(), x.GetMimetype(),
 			int64(x.GetFileLength()), x.GetFileSHA256(), x.GetFileEncSHA256(), x.GetMediaKey(),
@@ -171,12 +185,19 @@ func Normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 		// text in their own fields — extract before declaring unsupported.
 		if txt := extractRichText(msg); txt != "" {
 			m.Kind = core.KindText
-			m.Text = txt
+			m.Text = truncateRunes(txt, maxTextRunes)
 			fillReply(richContext(msg), &m, myJIDs)
 			return core.Incoming{Kind: core.IncomingNew, Message: m}, nil
 		}
 		m.Kind = core.KindUnsupported
 		m.RawKind = rawKindOf(msg)
+		// Sender-key envelopes precede the real message; storing them creates
+		// noise rows ("not synced") that never gain content. Checked last: a
+		// re-sent group message carries its new sender key along with the
+		// content.
+		if m.RawKind == "skdm" || m.RawKind == "unknown" && msg.GetFastRatchetKeySenderKeyDistributionMessage() != nil {
+			return ignore, nil
+		}
 		return core.Incoming{Kind: core.IncomingNew, Message: m}, nil
 	}
 
@@ -197,6 +218,7 @@ func Normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 	if blob, err := proto.Marshal(pm); err == nil {
 		md.Proto = blob // re-download material for later on-demand fetch (R4)
 	}
+	m.Text = truncateRunes(m.Text, maxTextRunes)
 	m.Media = md
 	fillReply(ci, &m, myJIDs)
 	return core.Incoming{Kind: core.IncomingNew, Message: m}, nil
@@ -235,7 +257,7 @@ func envelope(info *types.MessageInfo, source string, lidToPN map[string]string)
 	case types.DefaultUserServer, types.HiddenUserServer, types.GroupServer:
 		// ok
 	default:
-		return core.Message{}, false // newsletter, broadcast/status, call, … (non-goals)
+		return core.Message{}, false // newsletter, status, call, … (non-goals)
 	}
 	// A JID with an empty user part passes whatsmeow's IsEmpty (it only
 	// checks the server) — ingesting it creates junk chat/sender rows keyed
@@ -272,12 +294,18 @@ func envelope(info *types.MessageInfo, source string, lidToPN map[string]string)
 // or predating LID addressing) still learns the own mapping live in the lid
 // table. Without this fold, a mention of us in a LID-addressed group
 // references a JID that matches neither stored identity form.
+//
+// The search walks the whole table (thousands of pairs), so it only runs for
+// such a session: an account has one LID.
 func withOwnLIDs(myJIDs []string, lidToPN map[string]string) []string {
 	if len(myJIDs) == 0 || len(lidToPN) == 0 {
 		return myJIDs
 	}
 	own := make(map[string]bool, len(myJIDs))
 	for _, j := range myJIDs {
+		if strings.HasSuffix(j, "@"+types.HiddenUserServer) {
+			return myJIDs
+		}
 		own[j] = true
 		own[bare(j)] = true
 	}
@@ -320,6 +348,9 @@ func canonicalSender(info *types.MessageInfo, lidToPN map[string]string) types.J
 // and unmapped LIDs pass through unchanged — never guess a phone JID.
 func canonicalChat(info *types.MessageInfo, sender types.JID, lidToPN map[string]string) types.JID {
 	chat := info.Chat
+	if info.IsIncomingBroadcast() && !info.IsFromMe {
+		return sender // sent through a broadcast list: shows in the direct chat
+	}
 	if chat.Server != types.HiddenUserServer {
 		return chat
 	}
@@ -354,8 +385,12 @@ func rawKindOf(msg *waE2E.Message) string {
 		return "location"
 	case msg.GetLiveLocationMessage() != nil:
 		return "live_location"
-	case msg.GetPollCreationMessage() != nil, msg.GetPollUpdateMessage() != nil:
+	case msg.GetPollCreationMessage() != nil, msg.GetPollCreationMessageV2() != nil,
+		msg.GetPollCreationMessageV3() != nil, msg.GetPollCreationMessageV4() != nil,
+		msg.GetPollCreationMessageV5() != nil, msg.GetPollCreationMessageV6() != nil:
 		return "poll"
+	case msg.GetAlbumMessage() != nil:
+		return "album"
 	case msg.GetProductMessage() != nil:
 		return "product"
 	case msg.GetCall() != nil:
@@ -385,6 +420,23 @@ func textOf(m *waE2E.Message) string {
 		return t
 	}
 	return m.GetExtendedTextMessage().GetText()
+}
+
+// editedContent is the new text of an edit — a caption when the edited
+// message is media — with the context (mentions) that belongs to it.
+func editedContent(m *waE2E.Message) (string, *waE2E.ContextInfo) {
+	if inner := m.GetDocumentWithCaptionMessage().GetMessage(); inner != nil {
+		m = inner
+	}
+	switch {
+	case m.GetImageMessage() != nil:
+		return m.GetImageMessage().GetCaption(), m.GetImageMessage().GetContextInfo()
+	case m.GetVideoMessage() != nil:
+		return m.GetVideoMessage().GetCaption(), m.GetVideoMessage().GetContextInfo()
+	case m.GetDocumentMessage() != nil:
+		return m.GetDocumentMessage().GetCaption(), m.GetDocumentMessage().GetContextInfo()
+	}
+	return textOf(m), m.GetExtendedTextMessage().GetContextInfo()
 }
 
 // isForwarded reports whether the payload carries WhatsApp's forwarding
@@ -427,12 +479,14 @@ func fillReply(ci *waE2E.ContextInfo, m *core.Message, myJIDs []string) {
 	// Mention lists are remote-controlled length: cap the stored copy (the
 	// send path caps at 32 — sanitizeMentions) so one envelope with
 	// thousands of entries cannot bloat every page read.
-	mentioned := ci.GetMentionedJID()
-	if len(mentioned) > maxMentionEntries {
-		mentioned = mentioned[:maxMentionEntries]
-	}
-	for _, jid := range mentioned {
-		m.MentionedJIDs = append(m.MentionedJIDs, jid)
+	// Whether we are mentioned is decided on the full list: "tag everyone"
+	// in a big group can name us past the cap.
+	for i, jid := range ci.GetMentionedJID() {
+		if i < maxMentionEntries {
+			m.MentionedJIDs = append(m.MentionedJIDs, jid)
+		} else if m.HasMention {
+			break
+		}
 		for _, own := range myJIDs {
 			if jid == own || bare(jid) == bare(own) {
 				m.HasMention = true
@@ -448,8 +502,9 @@ func fillReply(ci *waE2E.ContextInfo, m *core.Message, myJIDs []string) {
 const (
 	maxTextRunes    = 65_536 // WhatsApp's own text cap; hostile servers can exceed it
 	maxMentionEntries = 32
-	// Timestamp window: 90 days back (clock-skewed clients), 1 day ahead.
-	minSaneTS int64 = 1_700_000_000 - 90*86400
+	// Timestamp window: from before WhatsApp existed (2009-01-01; history
+	// goes back years and must keep its real dates) to a fixed future bound.
+	minSaneTS int64 = 1_230_768_000
 	maxSaneTS int64 = 1_900_000_000 // ~2030: comfortably ahead of "now"
 )
 

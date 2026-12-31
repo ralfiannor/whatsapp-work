@@ -1,12 +1,14 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ralfiannor/whatsapp-work/internal/core"
@@ -80,8 +82,9 @@ func (s *Store) InsertMessages(ctx context.Context, msgs []core.Message) (insert
 			return inserted, fmt.Errorf("storage: batch begin: %w", txErr)
 		}
 		chunkInserted := 0
+		stmts := &stmtTx{tx: tx, stmts: map[string]*sql.Stmt{}}
 		for i := range chunk {
-			outcome, insErr := s.insertMessageTx(ctx, tx, &chunk[i])
+			outcome, insErr := s.insertMessageTx(ctx, stmts, &chunk[i])
 			if insErr != nil {
 				_ = tx.Rollback()
 				return inserted, insErr
@@ -98,8 +101,49 @@ func (s *Store) InsertMessages(ctx context.Context, msgs []core.Message) (insert
 	return inserted, nil
 }
 
+// querier is what the per-message work needs from a transaction.
+type querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// stmtTx is a transaction that parses each statement once. A batch runs the
+// same few statements for every row, and parsing them was over a third of its
+// time. The statements close with the transaction.
+type stmtTx struct {
+	tx    *sql.Tx
+	stmts map[string]*sql.Stmt
+}
+
+func (t *stmtTx) prepare(ctx context.Context, query string) (*sql.Stmt, error) {
+	if stmt, ok := t.stmts[query]; ok {
+		return stmt, nil
+	}
+	stmt, err := t.tx.PrepareContext(ctx, query)
+	if err == nil {
+		t.stmts[query] = stmt
+	}
+	return stmt, err
+}
+
+func (t *stmtTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	stmt, err := t.prepare(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	return stmt.ExecContext(ctx, args...)
+}
+
+func (t *stmtTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	stmt, err := t.prepare(ctx, query)
+	if err != nil {
+		return t.tx.QueryRowContext(ctx, query, args...) // reports the error
+	}
+	return stmt.QueryRowContext(ctx, args...)
+}
+
 // insertMessageTx does the per-message work inside a caller-owned tx.
-func (s *Store) insertMessageTx(ctx context.Context, tx *sql.Tx, m *core.Message) (outcome InsertOutcome, err error) {
+func (s *Store) insertMessageTx(ctx context.Context, tx querier, m *core.Message) (outcome InsertOutcome, err error) {
 	if m.SenderJID == "" {
 		m.SenderJID = m.ChatJID
 	}
@@ -181,39 +225,56 @@ func (s *Store) insertMessageTx(ctx context.Context, tx *sql.Tx, m *core.Message
 // ContextInfo, and dropping it here left mention-flagged content permanently
 // invisible to the Mentions filter and the inbox. A revoked row stays
 // deleted: re-adding its text would resurface it in search.
-func redeliverTx(ctx context.Context, tx *sql.Tx, m *core.Message, mentioned string) (InsertOutcome, error) {
-	var prevKind, prevRaw, prevText string
-	var prevMention, prevRevoked int
+//
+// A login re-delivers the whole history, nearly all of it unchanged: such a
+// row is not written, since every write of the text also rewrites its search
+// index entry.
+func redeliverTx(ctx context.Context, tx querier, m *core.Message, mentioned string) (InsertOutcome, error) {
+	type content struct {
+		kind, rawKind, text, mentioned  string
+		replyToID, replyToSender, quote string
+		hasMention, forwarded           bool
+	}
+	var prev content
+	var revoked bool
+	var edited int64
 	if err := tx.QueryRowContext(ctx, `
-		SELECT id, kind, raw_kind, text, has_mention, revoked FROM messages
-		WHERE chat_jid = ? AND sender_jid = ? AND message_id = ?`,
-		m.ChatJID, m.SenderJID, m.MessageID).Scan(&m.ID, &prevKind, &prevRaw, &prevText,
-		&prevMention, &prevRevoked); err != nil {
+		SELECT id, kind, raw_kind, text, mentioned_jids, reply_to_id, reply_to_sender,
+			quoted_text, has_mention, forwarded, revoked, COALESCE(edited_ts, 0)
+		FROM messages WHERE chat_jid = ? AND sender_jid = ? AND message_id = ?`,
+		m.ChatJID, m.SenderJID, m.MessageID).Scan(&m.ID, &prev.kind, &prev.rawKind, &prev.text,
+		&prev.mentioned, &prev.replyToID, &prev.replyToSender, &prev.quote,
+		&prev.hasMention, &prev.forwarded, &revoked, &edited); err != nil {
 		return InsertDuplicate, fmt.Errorf("storage: existing message row: %w", err)
 	}
-	if prevRevoked != 0 {
+	if revoked {
 		return InsertDuplicate, nil
 	}
-	kind, rawKind := escalateKind(prevKind, prevRaw, m)
-	if m.Text != "" || m.Kind != core.KindUnsupported || rawKind != prevRaw || m.HasMention || m.ReplyToID != "" {
+	if edited != 0 && prev.text != "" && m.Source == "live" {
+		// The sender's retry carries the original text; the edit that already
+		// landed is newer and decides text and mentions.
+		m.Text, m.HasMention, mentioned = prev.text, prev.hasMention, "[]"
+	}
+	next := content{
+		text: cmp.Or(m.Text, prev.text), mentioned: prev.mentioned,
+		replyToID:     cmp.Or(m.ReplyToID, prev.replyToID),
+		replyToSender: cmp.Or(m.ReplyToSender, prev.replyToSender),
+		quote:         cmp.Or(m.QuotedText, prev.quote),
+		hasMention:    m.HasMention || prev.hasMention,
+		forwarded:     m.Forwarded || prev.forwarded,
+	}
+	if mentioned != "[]" {
+		next.mentioned = mentioned
+	}
+	next.kind, next.rawKind = escalateKind(prev.kind, prev.rawKind, m)
+	if next != prev {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE messages SET
-				text = CASE WHEN ? != '' THEN ? ELSE text END,
-				kind = ?, raw_kind = ?,
-				has_mention = CASE WHEN ? != 0 THEN 1 ELSE has_mention END,
-				mentioned_jids = CASE WHEN ? != '[]' THEN ? ELSE mentioned_jids END,
-				reply_to_id = CASE WHEN ? != '' THEN ? ELSE reply_to_id END,
-				reply_to_sender = CASE WHEN ? != '' THEN ? ELSE reply_to_sender END,
-				quoted_text = CASE WHEN ? != '' THEN ? ELSE quoted_text END,
-				forwarded = CASE WHEN ? != 0 THEN 1 ELSE forwarded END,
-				updated_at = ?
+				text = ?, kind = ?, raw_kind = ?, has_mention = ?, mentioned_jids = ?,
+				reply_to_id = ?, reply_to_sender = ?, quoted_text = ?, forwarded = ?, updated_at = ?
 			WHERE id = ?`,
-			m.Text, m.Text, kind, rawKind,
-			m.HasMention, mentioned, mentioned,
-			m.ReplyToID, m.ReplyToID,
-			m.ReplyToSender, m.ReplyToSender,
-			m.QuotedText, m.QuotedText,
-			m.Forwarded, m.UpdatedAt, m.ID); err != nil {
+			next.text, next.kind, next.rawKind, next.hasMention, next.mentioned,
+			next.replyToID, next.replyToSender, next.quote, next.forwarded, m.UpdatedAt, m.ID); err != nil {
 			return InsertDuplicate, fmt.Errorf("storage: update message content: %w", err)
 		}
 	}
@@ -221,7 +282,7 @@ func redeliverTx(ctx context.Context, tx *sql.Tx, m *core.Message, mentioned str
 	// unrevoked incoming rows with has_mention. A row that only now learns
 	// it mentions us (a placeholder's content) joins it — and becomes an
 	// inbox item even in an unmarked group.
-	if m.HasMention && prevMention == 0 && !m.FromMe {
+	if next.hasMention && !prev.hasMention && !m.FromMe {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE chats SET mentioned_unread = mentioned_unread + 1
 			WHERE jid = ? AND ? > last_read_ts`, m.ChatJID, m.Timestamp); err != nil {
@@ -231,7 +292,7 @@ func redeliverTx(ctx context.Context, tx *sql.Tx, m *core.Message, mentioned str
 			return InsertDuplicate, err
 		}
 	}
-	if kind == prevKind && rawKind == prevRaw && (m.Text == "" || m.Text == prevText) {
+	if next.kind == prev.kind && next.rawKind == prev.rawKind && next.text == prev.text {
 		return InsertDuplicate, nil
 	}
 	// Visible content changed: the chat-list line still shows the old one
@@ -264,7 +325,7 @@ func isPlaceholder(rawKind string) bool {
 	return rawKind == core.RawKindPending || rawKind == core.RawKindViewOnce
 }
 
-func insertMedia(ctx context.Context, tx *sql.Tx, rowID int64, md *core.MediaMeta) error {
+func insertMedia(ctx context.Context, tx querier, rowID int64, md *core.MediaMeta) error {
 	if md.ID == "" {
 		if len(md.FileEncSHA256) > 0 {
 			md.ID = hex.EncodeToString(md.FileEncSHA256)
@@ -283,9 +344,13 @@ func insertMedia(ctx context.Context, tx *sql.Tx, rowID int64, md *core.MediaMet
 		ON CONFLICT (message_id) DO UPDATE SET
 			url = excluded.url,
 			direct_path = excluded.direct_path,
+			proto = COALESCE(excluded.proto, media.proto),
 			-- re-delivered messages must not reset a finished download
 			state = CASE WHEN media.state = 'downloaded' THEN media.state ELSE excluded.state END,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at
+		WHERE media.url IS NOT excluded.url OR media.direct_path IS NOT excluded.direct_path
+			OR (excluded.proto IS NOT NULL AND media.proto IS NOT excluded.proto)
+			OR media.state NOT IN ('downloaded', excluded.state)`,
 		md.ID, rowID, md.Kind, md.MIME, md.Size, md.Filename, md.Width, md.Height, md.DurationMS, "",
 		md.URL, md.DirectPath, md.MediaKey, md.FileSHA256, md.FileEncSHA256, md.Proto, md.State, now())
 	if err != nil {
@@ -459,6 +524,9 @@ func (s *Store) GetMessage(ctx context.Context, rowID int64) (*core.Message, err
 	if len(msgs) == 0 {
 		return nil, ErrNotFound
 	}
+	// message.updated carries this row and clients replace theirs with it:
+	// without the reactions every update would wipe the chips.
+	s.attachReactions(ctx, msgs)
 	return &msgs[0], nil
 }
 
@@ -617,28 +685,51 @@ func (s *Store) SetEdited(ctx context.Context, chatJID, senderJID, messageID, ne
 		return fmt.Errorf("storage: edit begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var rowID int64
+	var rowID, ts int64
+	var prevMention, fromMe bool
 	err = tx.QueryRowContext(ctx, `
-		UPDATE messages SET
-			text = CASE WHEN ? = '' THEN text ELSE ? END,
-			edited_ts = ?,
-			has_mention = CASE WHEN ? = '' THEN has_mention ELSE ? END,
-			mentioned_jids = CASE WHEN ? = '' THEN mentioned_jids ELSE ? END,
-			updated_at = ?
+		SELECT id, has_mention, from_me, timestamp FROM messages
 		WHERE chat_jid = ? AND sender_jid = ? AND message_id = ?
-		RETURNING id`,
-		newText, newText, editedTS,
-		newText, hasMention,
-		newText, string(mentioned),
-		now(), chatJID, senderJID, messageID).Scan(&rowID)
+		  AND revoked = 0 AND COALESCE(edited_ts, 0) <= ?`,
+		chatJID, senderJID, messageID, editedTS).Scan(&rowID, &prevMention, &fromMe, &ts)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil // edit of a message we never stored
+		return nil // never stored, deleted since, or older than the stored edit
 	}
 	if err != nil {
+		return fmt.Errorf("storage: edit lookup: %w", err)
+	}
+	if newText == "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET edited_ts = ?, updated_at = ? WHERE id = ?`,
+			editedTS, now(), rowID); err != nil {
+			return fmt.Errorf("storage: edit: %w", err)
+		}
+		return tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE messages SET text = ?, edited_ts = ?, has_mention = ?, mentioned_jids = ?, updated_at = ?
+		WHERE id = ?`, newText, editedTS, hasMention, string(mentioned), now(), rowID); err != nil {
 		return fmt.Errorf("storage: edit: %w", err)
 	}
+	if hasMention != prevMention && !fromMe {
+		delta := 1
+		if !hasMention {
+			delta = -1
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE chats SET mentioned_unread = MAX(mentioned_unread + ?, 0)
+			WHERE jid = ? AND ? > last_read_ts`, delta, chatJID, ts); err != nil {
+			return fmt.Errorf("storage: edit mention: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE chats SET last_preview = ?, updated_at = ?
+		WHERE jid = ? AND last_message_id = ? AND EXISTS (SELECT 1 FROM messages
+			WHERE id = ? AND kind NOT IN ('audio','sticker','document'))`,
+		truncatePreview(newText), now(), chatJID, messageID, rowID); err != nil {
+		return fmt.Errorf("storage: edit preview: %w", err)
+	}
 	// An edit that adds a mention makes the message an inbox item.
-	if newText != "" && hasMention {
+	if hasMention {
 		if err := openInboxItemTx(ctx, tx, rowID); err != nil {
 			return err
 		}
@@ -700,6 +791,71 @@ func (s *Store) LookupMessageRow(ctx context.Context, chatJID, messageID string)
 	return id, nil
 }
 
+// ApplyReactions stores a history batch's reactions, skipping those whose
+// message is unknown. twin names a person's other identity form (LID or phone,
+// empty when unknown); the newest reaction of either form wins. A login
+// re-delivers all of them, so an unchanged one is not written.
+func (s *Store) ApplyReactions(ctx context.Context, rs []core.ReactionRef, twin func(jid string) string) error {
+	for chunk := range slices.Chunk(rs, 500) {
+		if err := s.applyReactionsTx(ctx, chunk, twin); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) applyReactionsTx(ctx context.Context, rs []core.ReactionRef, twin func(jid string) string) error {
+	sqlTx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: reactions begin: %w", err)
+	}
+	defer func() { _ = sqlTx.Rollback() }()
+	tx := &stmtTx{tx: sqlTx, stmts: map[string]*sql.Stmt{}}
+	for _, r := range rs {
+		var rowID int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT id FROM messages WHERE chat_jid = ? AND message_id = ?
+			ORDER BY id DESC LIMIT 1`, r.ChatJID, r.TargetMessageID).Scan(&rowID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("storage: reaction target: %w", err)
+		}
+		other := twin(r.ReactorJID)
+		var newer bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (SELECT 1 FROM reactions
+				WHERE message_id = ? AND reactor_jid IN (?, ?) AND timestamp > ?)`,
+			rowID, r.ReactorJID, other, r.Timestamp).Scan(&newer); err != nil {
+			return fmt.Errorf("storage: newer reaction: %w", err)
+		}
+		if newer {
+			continue
+		}
+		gone := other
+		if r.Emoji == "" {
+			gone = r.ReactorJID
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM reactions WHERE message_id = ? AND reactor_jid IN (?, ?)`, rowID, other, gone); err != nil {
+			return fmt.Errorf("storage: delete reaction: %w", err)
+		}
+		if r.Emoji == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO reactions (message_id, reactor_jid, emoji, timestamp) VALUES (?,?,?,?)
+			ON CONFLICT (message_id, reactor_jid) DO UPDATE SET
+				emoji = excluded.emoji, timestamp = excluded.timestamp
+			WHERE excluded.timestamp != reactions.timestamp OR excluded.emoji != reactions.emoji`,
+			rowID, r.ReactorJID, r.Emoji, r.Timestamp); err != nil {
+			return fmt.Errorf("storage: upsert reaction: %w", err)
+		}
+	}
+	return sqlTx.Commit()
+}
+
 // UpsertReaction stores (or removes, when emoji == "") a reaction row.
 func (s *Store) UpsertReaction(ctx context.Context, messageRowID int64, reactorJID, emoji string, ts int64) error {
 	if emoji == "" {
@@ -712,7 +868,8 @@ func (s *Store) UpsertReaction(ctx context.Context, messageRowID int64, reactorJ
 	}
 	if _, err := s.w.ExecContext(ctx, `
 		INSERT INTO reactions (message_id, reactor_jid, emoji, timestamp) VALUES (?,?,?,?)
-		ON CONFLICT (message_id, reactor_jid) DO UPDATE SET emoji = excluded.emoji, timestamp = excluded.timestamp`,
+		ON CONFLICT (message_id, reactor_jid) DO UPDATE SET emoji = excluded.emoji, timestamp = excluded.timestamp
+		WHERE excluded.timestamp >= reactions.timestamp`,
 		messageRowID, reactorJID, emoji, ts); err != nil {
 		return fmt.Errorf("storage: upsert reaction: %w", err)
 	}
@@ -737,7 +894,7 @@ func (s *Store) RewriteSenderJIDs(ctx context.Context, lidToPN map[string]string
 	if err != nil {
 		return 0, err
 	}
-	var total int64
+	var total, deduped int64
 	var firstErr error
 	for _, lid := range present {
 		pn := lidToPN[lid]
@@ -749,7 +906,15 @@ func (s *Store) RewriteSenderJIDs(ctx context.Context, lidToPN map[string]string
 		// Deleting the LID twin first keeps the rewrite below from hitting
 		// UNIQUE(chat, sender, message_id) — which previously aborted the
 		// whole pass and left hundreds of duplicates behind.
-		if _, err := tx.ExecContext(ctx, `
+		dropped, err := foldTwinsTx(ctx, tx, senderTwins, lid, pn)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("storage: dedupe lid sender %s: carry state: %w", lid, err)
+			}
+			continue
+		}
+		deduped += dropped
+		if dres, err := tx.ExecContext(ctx, `
 			DELETE FROM messages WHERE sender_jid = ? AND EXISTS (
 				SELECT 1 FROM messages p
 				WHERE p.chat_jid = messages.chat_jid
@@ -759,6 +924,8 @@ func (s *Store) RewriteSenderJIDs(ctx context.Context, lidToPN map[string]string
 				firstErr = fmt.Errorf("storage: dedupe lid sender %s: %w", lid, err)
 			}
 			continue // one bad mapping must not abort the rest
+		} else if n, _ := dres.RowsAffected(); n > 0 {
+			deduped += n
 		}
 		// NOT EXISTS guard: immune to twins inserted between the map build
 		// and this tx (concurrent live ingest) — those are next pass's food.
@@ -788,7 +955,73 @@ func (s *Store) RewriteSenderJIDs(ctx context.Context, lidToPN map[string]string
 	if firstErr != nil {
 		return total, firstErr
 	}
+	// Both twins were counted as unread. Only when something was dropped: the
+	// recompute holds the single writer.
+	if deduped > 0 {
+		if err := s.RecomputeUnreadCounters(ctx); err != nil {
+			return total, fmt.Errorf("storage: rewrite senders recompute: %w", err)
+		}
+	}
 	return total, nil
+}
+
+// Twin joins for foldTwinsTx: l is the LID-keyed row, p its phone-keyed twin.
+// Both take the arguments (pn, lid).
+const (
+	senderTwins = `FROM messages l JOIN messages p ON p.chat_jid = l.chat_jid
+			AND p.message_id = l.message_id AND p.sender_jid = ?
+		WHERE l.sender_jid = ?`
+	chatTwins = `FROM messages l JOIN messages p ON p.sender_jid = l.sender_jid
+			AND p.message_id = l.message_id AND p.chat_jid = ?
+		WHERE l.chat_jid = ?`
+)
+
+// foldTwinsTx prepares row pairs holding one logical message for the dedupe
+// that deletes the LID-keyed one. What the user attached to the losing row
+// (done, snooze, star, reactions) and a revoke move to the survivor. When the
+// phone-keyed row is only a decrypt-failure placeholder and the LID row
+// brought the content, the placeholder is the one that goes. Returns the
+// number of placeholders dropped.
+func foldTwinsTx(ctx context.Context, tx *sql.Tx, twins, lid, pn string) (int64, error) {
+	const placeholder = `('` + core.RawKindPending + `', '` + core.RawKindViewOnce + `')`
+	contentInLID := twins + ` AND p.revoked = 0
+		AND p.kind = 'unsupported' AND p.raw_kind IN ` + placeholder + `
+		AND NOT (l.kind = 'unsupported' AND l.raw_kind IN ` + placeholder + `)`
+	carry := func(from, to, pairs string) []string {
+		return []string{
+			`INSERT INTO local_message_state (message_id, done, snoozed_until, starred, priority, done_at)
+			SELECT t.keep, ls.done, ls.snoozed_until, ls.starred, ls.priority, ls.done_at
+			FROM (SELECT ` + from + `.id AS gone, ` + to + `.id AS keep ` + pairs + `) t
+			JOIN local_message_state ls ON ls.message_id = t.gone
+			WHERE true
+			ON CONFLICT (message_id) DO UPDATE SET
+				done = MAX(done, excluded.done), starred = MAX(starred, excluded.starred),
+				snoozed_until = COALESCE(excluded.snoozed_until, snoozed_until),
+				done_at = COALESCE(done_at, excluded.done_at)`,
+			`UPDATE OR IGNORE reactions SET message_id = t.keep
+			FROM (SELECT ` + from + `.id AS gone, ` + to + `.id AS keep ` + pairs + `) t
+			WHERE reactions.message_id = t.gone`,
+		}
+	}
+	for _, q := range carry("p", "l", contentInLID) {
+		if _, err := tx.ExecContext(ctx, q, pn, lid); err != nil {
+			return 0, err
+		}
+	}
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM messages WHERE id IN (SELECT p.id `+contentInLID+`)`, pn, lid)
+	if err != nil {
+		return 0, err
+	}
+	dropped, _ := res.RowsAffected()
+	for _, q := range append(carry("l", "p", twins),
+		`UPDATE messages SET revoked = 1, text = '' WHERE revoked = 0
+			AND id IN (SELECT p.id `+twins+` AND l.revoked = 1)`) {
+		if _, err := tx.ExecContext(ctx, q, pn, lid); err != nil {
+			return dropped, err
+		}
+	}
+	return dropped, nil
 }
 
 // lidSendersTx lists the distinct @lid sender JIDs still stored on rows.
@@ -848,7 +1081,8 @@ func UnsupportedLabel(rawKind string) string {
 // then canonical). whatsmeow's LID store only knows mappings it observed
 // live — accounts that never carried SenderAlt (business senders are the
 // usual case) stay unmapped there, so the stored evidence is the only
-// source. Fresh mappings win on conflict.
+// source. Entries already in the map win: a message_id is chosen by its
+// sender, so a shared id is weaker evidence than whatsmeow's own mapping.
 func (s *Store) DeriveSenderMappings(ctx context.Context, into map[string]string) error {
 	// MATERIALIZED resolves the LID side first: a few hundred rows read from
 	// idx_messages_lid_sender (its WHERE must match this substr term exactly).
@@ -877,7 +1111,9 @@ func (s *Store) DeriveSenderMappings(ctx context.Context, into map[string]string
 		if err := rows.Scan(&lid, &pn); err != nil {
 			return fmt.Errorf("storage: derive sender mappings scan: %w", err)
 		}
-		into[lid] = pn
+		if _, known := into[lid]; !known {
+			into[lid] = pn
+		}
 	}
 	return rows.Err()
 }
@@ -889,11 +1125,11 @@ func (s *Store) DeriveSenderMappings(ctx context.Context, into map[string]string
 func (s *Store) DirectChatPhoneFallbacks(ctx context.Context) (map[string]string, error) {
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT c.jid, (SELECT m.sender_jid FROM messages m
-			WHERE m.chat_jid = c.jid AND m.sender_jid LIKE '%@s.whatsapp.net'
+			WHERE m.chat_jid = c.jid AND m.from_me = 0 AND m.sender_jid LIKE '%@s.whatsapp.net'
 			ORDER BY m.timestamp DESC LIMIT 1)
 		FROM chats c
 		WHERE c.kind = 'direct' AND c.jid LIKE '%@lid'
-		  AND (c.display_name = '' OR c.display_name LIKE '%@lid%')`)
+		  AND (c.display_name = '' OR c.display_name LIKE '%@lid%' OR c.display_name LIKE '•••%')`)
 	if err != nil {
 		return nil, fmt.Errorf("storage: chat phone fallbacks: %w", err)
 	}

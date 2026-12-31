@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/ralfiannor/whatsapp-work/internal/core"
 	"go.mau.fi/whatsmeow/types"
@@ -25,6 +26,7 @@ func TestOnReceiptCanonicalizesLIDSender(t *testing.T) {
 		lidCache: map[string]string{
 			"11111111111111@lid": "254799000111@s.whatsapp.net",
 		},
+		lidCacheAt: time.Now(),
 	}
 	c.onReceipt(&events.Receipt{
 		MessageSource: types.MessageSource{
@@ -51,6 +53,9 @@ func TestOnReceiptEmptySenderFallsBackToOwnPN(t *testing.T) {
 		log:     quietLog(),
 		evCh:    make(chan core.RawEvent, 4),
 		ownJIDs: []string{"254700000001@s.whatsapp.net", "22222222222222@lid"},
+		// no known mappings
+		lidCache:   map[string]string{},
+		lidCacheAt: time.Now(),
 	}
 	c.onReceipt(&events.Receipt{
 		MessageSource: types.MessageSource{

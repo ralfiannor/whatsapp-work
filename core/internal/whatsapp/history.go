@@ -1,6 +1,9 @@
 package whatsapp
 
 import (
+	"maps"
+	"strings"
+
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	waWeb "go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
@@ -25,7 +28,9 @@ func ConvertHistory(myJIDs []string, data *waHistorySync.HistorySync, parse webM
 		return nil
 	}
 	var out []core.RawEvent
+	extended := false // lidToPN is ours to write: a copy with the payload's own pairs
 	pushByJID := map[string]string{}
+	myJIDs = withOwnLIDs(myJIDs, lidToPN) // once per payload, not per message
 	own := make(map[string]bool, len(myJIDs))
 	for _, j := range myJIDs {
 		own[j] = true
@@ -45,8 +50,34 @@ func ConvertHistory(myJIDs []string, data *waHistorySync.HistorySync, parse webM
 			kind = core.KindGroup
 		}
 
+		// The batch must name the same chat Normalize files its messages
+		// under: the peer's phone JID when it is known.
+		chatKey := chatJID.ToNonAD().String()
+		if chatJID.Server == types.HiddenUserServer {
+			if pn, err := types.ParseJID(conv.GetPnJID()); lidToPN[chatKey] == "" && err == nil &&
+				pn.Server == types.DefaultUserServer && pn.User != "" {
+				if !extended {
+					// Readers share the caller's map. One copy per payload:
+					// it holds thousands of pairs.
+					lidToPN = maps.Clone(lidToPN)
+					if lidToPN == nil {
+						lidToPN = map[string]string{}
+					}
+					extended = true
+				}
+				lidToPN[chatKey] = pn.ToNonAD().String()
+				if own[lidToPN[chatKey]] && !own[chatKey] { // the chat with ourselves
+					myJIDs = append(myJIDs, chatKey)
+					own[chatKey] = true
+				}
+			}
+			if pn := lidToPN[chatKey]; pn != "" {
+				chatKey = pn
+			}
+		}
+
 		batch := core.EventHistoryBatch{Chat: core.Chat{
-			JID:  chatJID.String(),
+			JID:  chatKey,
 			Kind: kind,
 			// Synced history counts as read (docs/schema.md): the read
 			// position starts at the newest synced timestamp.
@@ -64,11 +95,12 @@ func ConvertHistory(myJIDs []string, data *waHistorySync.HistorySync, parse webM
 			if err != nil || msgEvt == nil {
 				continue
 			}
-			inc, err := Normalize(myJIDs, msgEvt, "history", lidToPN)
+			inc, err := normalize(myJIDs, msgEvt, "history", lidToPN)
 			if err != nil || inc.Kind == core.IncomingIgnore {
 				continue
 			}
 			batch.Items = append(batch.Items, inc)
+			batch.Items = append(batch.Items, historyReactions(web, inc, chatKey, myJIDs, lidToPN)...)
 			if pn := msgEvt.Info.PushName; pn != "" && !inc.Message.FromMe && !own[inc.Message.SenderJID] {
 				pushByJID[inc.Message.SenderJID] = pn
 			}
@@ -92,6 +124,40 @@ func ConvertHistory(myJIDs []string, data *waHistorySync.HistorySync, parse webM
 	}
 	if len(contacts) > 0 {
 		out = append(out, core.EventContacts{Contacts: contacts})
+	}
+	return out
+}
+
+// historyReactions reads the reactions a history record carries along with its
+// message; live ones arrive as messages of their own. A reaction's key names
+// its author the way any message key does.
+func historyReactions(web *waWeb.WebMessageInfo, target core.Incoming, chatJID string, myJIDs []string, lidToPN map[string]string) []core.Incoming {
+	if target.Kind != core.IncomingNew {
+		return nil
+	}
+	var out []core.Incoming
+	for _, r := range web.GetReactions() {
+		reactor := chatJID
+		if key := r.GetKey(); key.GetFromMe() {
+			reactor = firstOwnPN(myJIDs)
+		} else if p, err := types.ParseJID(key.GetParticipant()); err == nil && !p.IsEmpty() {
+			reactor = p.ToNonAD().String()
+		} else if strings.HasSuffix(chatJID, "@g.us") {
+			continue // no author named: only a direct chat has an obvious one
+		}
+		if pn := lidToPN[reactor]; pn != "" {
+			reactor = pn
+		}
+		if reactor == "" {
+			continue
+		}
+		out = append(out, core.Incoming{Kind: core.IncomingReaction, Reaction: core.ReactionRef{
+			ChatJID:         target.Message.ChatJID,
+			TargetMessageID: target.Message.MessageID,
+			ReactorJID:      reactor,
+			Emoji:           r.GetText(),
+			Timestamp:       r.GetSenderTimestampMS() / 1000,
+		}})
 	}
 	return out
 }

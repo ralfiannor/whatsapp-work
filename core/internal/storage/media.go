@@ -18,6 +18,10 @@ type MediaRow struct {
 	State        string
 	LocalPath    string
 	Size         int64
+	Filename     string
+	Width        int
+	Height       int
+	DurationMS   int64
 	Proto        []byte
 }
 
@@ -25,10 +29,12 @@ type MediaRow struct {
 func (s *Store) GetMedia(ctx context.Context, messageRowID int64) (*MediaRow, error) {
 	var r MediaRow
 	err := s.r.QueryRowContext(ctx, `
-		SELECT md.message_id, m.chat_jid, md.id, md.kind, md.mime, md.state, md.local_path, md.size, md.proto
+		SELECT md.message_id, m.chat_jid, md.id, md.kind, md.mime, md.state, md.local_path, md.size,
+			md.filename, md.width, md.height, md.duration_ms, md.proto
 		FROM media md JOIN messages m ON m.id = md.message_id
 		WHERE md.message_id = ?`, messageRowID).
-		Scan(&r.MessageRowID, &r.ChatJID, &r.MediaID, &r.Kind, &r.MIME, &r.State, &r.LocalPath, &r.Size, &r.Proto)
+		Scan(&r.MessageRowID, &r.ChatJID, &r.MediaID, &r.Kind, &r.MIME, &r.State, &r.LocalPath, &r.Size,
+			&r.Filename, &r.Width, &r.Height, &r.DurationMS, &r.Proto)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -38,15 +44,19 @@ func (s *Store) GetMedia(ctx context.Context, messageRowID int64) (*MediaRow, er
 	return &r, nil
 }
 
-// SetMediaDownloaded marks a media item downloaded at localPath.
+// SetMediaDownloaded marks a media item downloaded at localPath. ErrNotFound
+// means the row was wiped or deduplicated while the bytes were on the wire.
 func (s *Store) SetMediaDownloaded(ctx context.Context, messageRowID int64, localPath string, size int64) error {
-	_, err := s.w.ExecContext(ctx, `
+	res, err := s.w.ExecContext(ctx, `
 		UPDATE media SET
 			state = 'downloaded', local_path = ?, size = ?,
 			downloaded_at = strftime('%s','now'), updated_at = strftime('%s','now')
 		WHERE message_id = ?`, localPath, size, messageRowID)
 	if err != nil {
 		return fmt.Errorf("storage: media downloaded: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }
@@ -117,32 +127,66 @@ func (s *Store) MediaEvictionCandidates(ctx context.Context, bytesToFree int64) 
 	return victims, nil
 }
 
+// MediaPathInUse reports whether any row still claims a cache file.
+func (s *Store) MediaPathInUse(ctx context.Context, path string) (bool, error) {
+	var used bool
+	if err := s.r.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM media WHERE state = 'downloaded' AND local_path = ?)`, path).Scan(&used); err != nil {
+		return false, fmt.Errorf("storage: media path in use: %w", err)
+	}
+	return used, nil
+}
+
 // ClearDownloadedMedia clears a batch of successfully removed cache entries
-// in one writer transaction.
-func (s *Store) ClearDownloadedMedia(ctx context.Context, rowIDs []int64) error {
+// in one writer transaction. A file is shared by every row with the same media
+// id (a forwarded image), so all of them are cleared; their message row ids
+// are returned.
+func (s *Store) ClearDownloadedMedia(ctx context.Context, rowIDs []int64) ([]int64, error) {
 	if len(rowIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("storage: media eviction begin: %w", err)
+		return nil, fmt.Errorf("storage: media eviction begin: %w", err)
 	}
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `UPDATE media SET state='not_downloaded',
-		local_path='', downloaded_at=NULL, updated_at=strftime('%s','now') WHERE message_id=?`)
+		local_path='', downloaded_at=NULL, updated_at=strftime('%s','now')
+		WHERE state='downloaded' AND (id, local_path) = (SELECT id, local_path FROM media WHERE message_id=?)
+		RETURNING message_id`)
 	if err != nil {
-		return fmt.Errorf("storage: media eviction prepare: %w", err)
+		return nil, fmt.Errorf("storage: media eviction prepare: %w", err)
 	}
 	defer stmt.Close()
+	var cleared []int64
 	for _, id := range rowIDs {
-		if _, err := stmt.ExecContext(ctx, id); err != nil {
-			return fmt.Errorf("storage: media eviction row %d: %w", id, err)
+		ids, err := clearedRows(ctx, stmt, id)
+		if err != nil {
+			return nil, fmt.Errorf("storage: media eviction row %d: %w", id, err)
 		}
+		cleared = append(cleared, ids...)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("storage: media eviction commit: %w", err)
+		return nil, fmt.Errorf("storage: media eviction commit: %w", err)
 	}
-	return nil
+	return cleared, nil
+}
+
+func clearedRows(ctx context.Context, stmt *sql.Stmt, rowID int64) ([]int64, error) {
+	rows, err := stmt.QueryContext(ctx, rowID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // OldestDownloaded lists downloaded media by least-recently-downloaded first

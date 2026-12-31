@@ -43,6 +43,7 @@ func New(a *app.App, d *events.Dispatcher, token, version string, lg *slog.Logge
 		lg = slog.Default()
 	}
 	s := &Server{api: a, disp: d, token: token, version: version, log: lg, start: time.Now()}
+	s.httpSrv = &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	s.hub = newHub(d, lg)
 	go s.hub.run()
 	return s
@@ -73,6 +74,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /messages/{id}/star", s.handleMsgStar)
 	mux.HandleFunc("POST /chats/{jid}/star", s.handleChatStar)
 	mux.HandleFunc("POST /chats/{jid}/work", s.handleChatWork)
+	mux.HandleFunc("POST /chats/{jid}/mute", s.handleChatMute)
+	mux.HandleFunc("POST /chats/{jid}/pin", s.handleChatPin)
 	mux.HandleFunc("POST /chats/{jid}/done", s.handleChatDone)
 	mux.HandleFunc("POST /chats/{jid}/snooze", s.handleChatSnooze)
 	mux.HandleFunc("POST /media/{id}/download", s.handleMediaDownload)
@@ -81,13 +84,10 @@ func (s *Server) Handler() http.Handler {
 	return s.auth(mux)
 }
 
-// Serve runs the API on ln until Shutdown. The http.Server is built before
-// Serve starts so Shutdown (called from another goroutine) never races the
-// field write.
+// Serve runs the API on ln until Shutdown. The http.Server is built in New so
+// Shutdown (called from another goroutine) never races the field write.
 func (s *Server) Serve(ln net.Listener) error {
-	s.httpSrv = &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
-	ready := s.httpSrv // local copy: Shutdown may run concurrently with Serve
-	err := ready.Serve(ln)
+	err := s.httpSrv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -99,10 +99,33 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.hub != nil {
 		s.hub.close()
 	}
-	if s.httpSrv != nil {
-		return s.httpSrv.Shutdown(ctx)
+	return s.httpSrv.Shutdown(ctx)
+}
+
+// detached outlives the client's request: once WhatsApp may have acted on a
+// call, a client that gave up must not stop us from recording the outcome (a
+// sent message missing from the transcript gets sent again).
+func detached(r *http.Request, limit time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), limit)
+}
+
+const (
+	callLimit     = 2 * time.Minute
+	transferLimit = 10 * time.Minute // 20 MB upload or a media download on a slow line
+)
+
+// writeMutationErr maps the errors of a state-changing call to a status.
+func writeMutationErr(w http.ResponseWriter, err error, missing string) {
+	switch {
+	case errors.Is(err, storage.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", missing)
+	case errors.Is(err, app.ErrEmptyMessage):
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	case errors.Is(err, app.ErrMediaTooLarge):
+		writeErr(w, http.StatusRequestEntityTooLarge, "too_large", err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 	}
-	return nil
 }
 
 // ---- middleware ----
@@ -190,7 +213,9 @@ func (s *Server) handleLink(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if err := s.api.Logout(r.Context()); err != nil {
+	ctx, cancel := detached(r, callLimit)
+	defer cancel()
+	if err := s.api.Logout(ctx); err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
@@ -241,6 +266,14 @@ func (s *Server) handleChats(w http.ResponseWriter, r *http.Request) {
 		chats = chats[:limit]
 		last := chats[len(chats)-1]
 		next = strconv.FormatInt(last.LastMessageTS, 10) + "," + last.JID
+	}
+	if filter := q.Get("filter"); cursor == 0 && (filter == "" || filter == "all") {
+		// The cursor above stays on the recency page: pinned chats ride
+		// along on top of it.
+		if chats, err = s.api.WithPinned(r.Context(), chats); err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"chats": chats, "next_cursor": next})
 }
@@ -303,16 +336,19 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "chat_jid and text are required")
 		return
 	}
-	m, err := s.api.SendText(r.Context(), body.ChatJID, body.Text, body.ReplyTo, body.MentionedIDs)
+	ctx, cancel := detached(r, callLimit)
+	defer cancel()
+	m, err := s.api.SendText(ctx, body.ChatJID, body.Text, body.ReplyTo, body.MentionedIDs)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		writeMutationErr(w, err, "no such chat")
 		return
 	}
 	writeJSON(w, http.StatusCreated, m)
 }
 
 // handleSendMedia uploads raw body bytes as media: Content-Type is the media
-// mime; caption/filename/reply_id/reply_sender ride as query params.
+// mime; caption/filename/reply_id/reply_sender and repeated mention ride as
+// query params.
 func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	jid := r.PathValue("jid")
 	mime := r.Header.Get("Content-Type")
@@ -321,6 +357,10 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 21<<20))
+	if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
+		writeMutationErr(w, app.ErrMediaTooLarge, "")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "media body: "+err.Error())
 		return
@@ -329,10 +369,12 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	if id := q.Get("reply_id"); id != "" {
 		reply = &core.ReplyRef{ID: id, Sender: q.Get("reply_sender")}
 	}
-	m, err := s.api.SendMedia(r.Context(), jid, body, mime,
-		q.Get("filename"), q.Get("caption"), reply)
+	ctx, cancel := detached(r, transferLimit)
+	defer cancel()
+	m, err := s.api.SendMedia(ctx, jid, body, mime,
+		q.Get("filename"), q.Get("caption"), reply, q["mention"])
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		writeMutationErr(w, err, "no such chat")
 		return
 	}
 	writeJSON(w, http.StatusCreated, m)
@@ -440,8 +482,6 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, inbox)
 }
 
-func boolBody(field string) bool { return field == "true" || field == "1" }
-
 func (s *Server) handleMsgDone(w http.ResponseWriter, r *http.Request) {
 	rowID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -456,7 +496,7 @@ func (s *Server) handleMsgDone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.api.SetMessageDone(r.Context(), rowID, body.Done); err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		writeMutationErr(w, err, "no such message")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -487,7 +527,7 @@ func (s *Server) handleMsgSnooze(w http.ResponseWriter, r *http.Request) {
 		until = time.Now().Add(time.Duration(body.Minutes) * time.Minute).Unix()
 	}
 	if err := s.api.SetMessageSnoozed(r.Context(), rowID, until); err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		writeMutationErr(w, err, "no such message")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"snoozed_until": until})
@@ -507,7 +547,7 @@ func (s *Server) handleMsgStar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.api.SetMessageStarred(r.Context(), rowID, body.Starred); err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		writeMutationErr(w, err, "no such message")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -522,7 +562,7 @@ func (s *Server) handleChatStar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.api.SetChatStarred(r.Context(), r.PathValue("jid"), body.Starred); err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		writeMutationErr(w, err, "no such chat")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -537,10 +577,59 @@ func (s *Server) handleChatWork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.api.SetChatWork(r.Context(), r.PathValue("jid"), body.Work); err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		writeMutationErr(w, err, "no such chat")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleChatMute and handleChatPin change the account's own chat settings:
+// they sync to the phone and every other linked device.
+func (s *Server) handleChatMute(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Muted bool  `json:"muted"`
+		Until int64 `json:"until"` // absolute unix seconds (0 = until unmuted)
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	until := int64(0)
+	if body.Muted {
+		until = body.Until
+		if until == 0 {
+			until = core.MutedForever
+		}
+		if until <= time.Now().Unix() || until > core.MutedForever {
+			writeErr(w, http.StatusBadRequest, "bad_request", "until must be a future unix timestamp")
+			return
+		}
+	}
+	s.writeChatSettingResult(w, s.api.SetChatMute(r.Context(), r.PathValue("jid"), until))
+}
+
+func (s *Server) handleChatPin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Pinned bool `json:"pinned"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	s.writeChatSettingResult(w, s.api.SetChatPinned(r.Context(), r.PathValue("jid"), body.Pinned))
+}
+
+func (s *Server) writeChatSettingResult(w http.ResponseWriter, err error) {
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, storage.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", "no such chat")
+	case errors.Is(err, app.ErrPinLimit):
+		writeErr(w, http.StatusConflict, "pin_limit", err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+	}
 }
 
 // handleChatDone/handleChatSnooze are the conversation-level bulk actions:
@@ -598,7 +687,9 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "bad message id")
 		return
 	}
-	m, err := s.api.DownloadMedia(r.Context(), rowID)
+	ctx, cancel := detached(r, transferLimit)
+	defer cancel()
+	m, err := s.api.DownloadMedia(ctx, rowID)
 	switch {
 	case errors.Is(err, storage.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "no media for that message")
@@ -663,13 +754,14 @@ func decodeBody(r *http.Request, v any) error {
 // ---- WebSocket hub ----
 
 type wsConn struct {
-	conn *websocket.Conn
+	conn *websocket.Conn // nil until the upgrade completes (hub.attach)
 	out  chan hubEvent
-	seq  int64
+	base uint64 // hub sequence at registration; wire seq counts from here
 }
 
 type hubEvent struct {
 	typ     string
+	seq     uint64 // the hub's subscription sequence (events.Event.Seq)
 	payload json.RawMessage
 }
 
@@ -681,6 +773,7 @@ type hub struct {
 
 	mu    sync.Mutex
 	conns map[*wsConn]struct{}
+	seq   uint64 // newest event broadcast
 	done  chan struct{}
 }
 
@@ -717,7 +810,7 @@ func (h *hub) run() {
 				h.log.Error("ipc: marshal event", "type", ev.Type, "err", err)
 				continue
 			}
-			h.broadcast(hubEvent{typ: ev.Type, payload: payload})
+			h.broadcast(hubEvent{typ: ev.Type, seq: ev.Seq, payload: payload})
 		}
 	}
 }
@@ -725,13 +818,16 @@ func (h *hub) run() {
 func (h *hub) broadcast(ev hubEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.seq = ev.seq
 	for c := range h.conns {
 		select {
 		case c.out <- ev:
 		default:
 			// Slow consumer: close it; the client refetches on reconnect.
 			h.log.Warn("ipc: closing slow WS connection")
-			go c.conn.Close(websocket.StatusPolicyViolation, "slow consumer")
+			if c.conn != nil {
+				go c.conn.Close(websocket.StatusPolicyViolation, "slow consumer")
+			}
 			delete(h.conns, c)
 		}
 	}
@@ -740,7 +836,21 @@ func (h *hub) broadcast(ev hubEvent) {
 func (h *hub) add(c *wsConn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	c.base = h.seq
 	h.conns[c] = struct{}{}
+}
+
+// attach hands a registered connection its upgraded socket. It reports false
+// when the hub dropped the connection during the upgrade (shutdown, or a
+// full buffer); the caller then owns closing conn.
+func (h *hub) attach(c *wsConn, conn *websocket.Conn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.conns[c]; !ok {
+		return false
+	}
+	c.conn = conn
+	return true
 }
 
 func (h *hub) remove(c *wsConn) {
@@ -759,7 +869,9 @@ func (h *hub) close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for c := range h.conns {
-		go c.conn.Close(websocket.StatusGoingAway, "server shutting down")
+		if c.conn != nil {
+			go c.conn.Close(websocket.StatusGoingAway, "server shutting down")
+		}
 	}
 	h.conns = make(map[*wsConn]struct{})
 }
@@ -770,14 +882,22 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "missing or invalid token")
 		return
 	}
+	// Register before upgrading: the client can read as soon as the 101 is
+	// out, before Accept returns. An event broadcast in that gap would be
+	// lost, and seq is per connection, so the client would never notice.
+	c := &wsConn{out: make(chan hubEvent, 128)}
+	s.hub.add(c)
 	// Default origin verification (coder/websocket) rejects browser
 	// cross-origin upgrades; non-browser clients send no Origin and pass.
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
+		s.hub.remove(c)
 		return // Accept already wrote the error response
 	}
-	c := &wsConn{conn: conn, out: make(chan hubEvent, 128)}
-	s.hub.add(c)
+	if !s.hub.attach(c, conn) {
+		conn.Close(websocket.StatusGoingAway, "connection dropped during upgrade")
+		return
+	}
 
 	go s.wsWritePump(c)
 	go s.wsReadPump(c)
@@ -790,12 +910,11 @@ func (s *Server) wsWritePump(c *wsConn) {
 		var data json.RawMessage
 		select {
 		case ev := <-c.out:
-			c.seq++
 			data = mustJSON(struct {
 				Type string          `json:"type"`
-				Seq  int64           `json:"seq"`
+				Seq  uint64          `json:"seq"`
 				Data json.RawMessage `json:"data"`
-			}{Type: ev.typ, Seq: c.seq, Data: ev.payload})
+			}{Type: ev.typ, Seq: ev.seq - c.base, Data: ev.payload})
 		case <-ticker.C:
 			data = mustJSON(map[string]string{"type": "ping"})
 		}

@@ -6,6 +6,7 @@
 package whatsapp_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -200,5 +201,96 @@ func TestGroupInfoToChat(t *testing.T) {
 	}
 	if whatsapp.GroupInfoToChat(&events.GroupInfo{JID: mustJID(group)}) != nil {
 		t.Fatal("group info without a name must not produce a chat update")
+	}
+}
+
+// A LID-keyed conversation and its messages must land in one chat: the batch
+// used to create the @lid row only, and the inserts failed on the foreign key.
+func TestConvertHistoryLIDConversation(t *testing.T) {
+	const lid, pn = "999000111222333@lid", "254700000002@s.whatsapp.net"
+	conv := func(pnJID *string) *waHistory.HistorySync {
+		return &waHistory.HistorySync{Conversations: []*waHistory.Conversation{{
+			ID: strp(lid), PnJID: pnJID, LastMsgTimestamp: u64p(1700000100),
+			Messages: []*waHistory.HistorySyncMsg{{Message: webMsg("h1", false, 1700000100, &waE2E.Message{Conversation: strp("hi")})}},
+		}}}
+	}
+	for name, tc := range map[string]struct {
+		data  *waHistory.HistorySync
+		known map[string]string
+	}{
+		"mapping known":           {conv(nil), map[string]string{lid: pn}},
+		"mapping in conversation": {conv(strp(pn)), nil},
+	} {
+		b := whatsapp.ConvertHistory([]string{me}, tc.data, fakeParse, tc.known)[0].(core.EventHistoryBatch)
+		if b.Chat.JID != pn || b.Items[0].Message.ChatJID != pn {
+			t.Errorf("%s: batch chat %s, message chat %s, want %s", name, b.Chat.JID, b.Items[0].Message.ChatJID, pn)
+		}
+	}
+}
+
+// A session without a stored LID learns its own from the payload's chat with
+// ourselves; mentions by that LID in the same payload are ours.
+func TestConvertHistoryOwnLIDFromPayload(t *testing.T) {
+	const myLID = "999000111222444@lid"
+	mention := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:        strp("@999000111222444 hi"),
+		ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{myLID}},
+	}}
+	data := &waHistory.HistorySync{Conversations: []*waHistory.Conversation{
+		{ID: strp(myLID), PnJID: strp(me)},
+		{ID: strp(group), Messages: []*waHistory.HistorySyncMsg{
+			{Message: webMsg("m1", false, 1_700_000_000, mention)},
+		}},
+	}}
+	shared := map[string]string{"999000111222333@lid": alice}
+	out := whatsapp.ConvertHistory([]string{me}, data, fakeParse, shared)
+	batch := out[1].(core.EventHistoryBatch)
+	if len(batch.Items) != 1 || !batch.Items[0].Message.HasMention {
+		t.Errorf("items = %+v, want one that mentions us", batch.Items)
+	}
+	if len(shared) != 1 {
+		t.Errorf("the caller's shared map was written to: %v", shared)
+	}
+}
+
+// History messages carry the reactions they collected; each key names its
+// author like a message key does.
+func TestConvertHistoryReactions(t *testing.T) {
+	yes, no := true, false
+	ms := int64(1_700_000_300_000)
+	aliceLID := "999000111222333@lid"
+	m := webMsg("h1", false, 1700000100, &waE2E.Message{Conversation: strp("standup in 5")})
+	// The third names nobody; the fourth was taken back.
+	m.Reactions = []*waWeb.Reaction{
+		{Key: &waCommon.MessageKey{FromMe: &no, Participant: &aliceLID}, Text: strp("👍"), SenderTimestampMS: &ms},
+		{Key: &waCommon.MessageKey{FromMe: &yes}, Text: strp("🎉"), SenderTimestampMS: &ms},
+		{Key: &waCommon.MessageKey{FromMe: &no}, Text: strp("🤷")},
+		{Key: &waCommon.MessageKey{FromMe: &no, Participant: strp("254700000003@s.whatsapp.net")}, SenderTimestampMS: &ms},
+	}
+	dm := webMsg("d1", true, 1700000100, &waE2E.Message{Conversation: strp("done")})
+	dm.Reactions = []*waWeb.Reaction{{Key: &waCommon.MessageKey{FromMe: &no}, Text: strp("🙏"), SenderTimestampMS: &ms}}
+
+	evs := whatsapp.ConvertHistory([]string{me}, &waHistory.HistorySync{Conversations: []*waHistory.Conversation{
+		{ID: strp(group), Messages: []*waHistory.HistorySyncMsg{{Message: m}}},
+		{ID: strp(alice), Messages: []*waHistory.HistorySyncMsg{{Message: dm}}},
+	}}, fakeParse, map[string]string{aliceLID: alice})
+	var got []core.ReactionRef
+	for _, ev := range evs {
+		if b, ok := ev.(core.EventHistoryBatch); ok {
+			for _, inc := range b.Items {
+				if inc.Kind == core.IncomingReaction {
+					got = append(got, inc.Reaction)
+				}
+			}
+		}
+	}
+	want := []core.ReactionRef{
+		{ChatJID: group, TargetMessageID: "h1", ReactorJID: alice, Emoji: "👍", Timestamp: ms / 1000},
+		{ChatJID: group, TargetMessageID: "h1", ReactorJID: me, Emoji: "🎉", Timestamp: ms / 1000},
+		{ChatJID: group, TargetMessageID: "h1", ReactorJID: "254700000003@s.whatsapp.net", Timestamp: ms / 1000},
+		{ChatJID: alice, TargetMessageID: "d1", ReactorJID: alice, Emoji: "🙏", Timestamp: ms / 1000},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("reactions = %+v\nwant %+v", got, want)
 	}
 }

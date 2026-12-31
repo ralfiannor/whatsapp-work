@@ -25,9 +25,13 @@ func TestRewriteMentionTokens(t *testing.T) {
 		mentions []string
 		want     string
 	}{
-		{"digits passthrough", "@229660558364874 test", []string{"229660558364874@lid"}, "@229660558364874 test"},
+		{"digits passthrough", "@999000111222333 test", []string{"999000111222333@lid"}, "@999000111222333 test"},
 		{"single word label", "@Ann x", []string{"111@lid"}, "@111 x"},
 		{"no mentions passthrough", "@Ann only", nil, "@Ann only"},
+		{"e-mail address", "mail ops@example.com @111 ok", []string{"111@lid"}, "mail ops@example.com @111 ok"},
+		{"lone at sign", "lunch @ 12 @Ann", []string{"111@lid"}, "lunch @ 12 @111"},
+		{"same person twice", "@111 and @111", []string{"111@lid"}, "@111 and @111"},
+		{"unusable mention keeps its label", "@Bob @Ann", []string{"@lid", "111@lid"}, "@Bob @111"},
 		{"plain text", "no tokens here", []string{"1@lid"}, "no tokens here"},
 	}
 	for _, tc := range cases {
@@ -40,13 +44,13 @@ func TestRewriteMentionTokens(t *testing.T) {
 // mentionWireText gates the positional token rewrite to LID-space groups.
 // In old-format groups the composer now sends identity-digit tokens itself;
 // the word-boundary swallow here cannot know where a multi-word display
-// label ends and corrupted it ("@Nura Biks" → "@digits Biks" on receivers).
+// label ends and corrupted it ("@Sample Contact" → "@digits Contact" on receivers).
 func TestMentionWireTextGatedToLIDSpaceGroups(t *testing.T) {
-	nonLID := mustJID(t, "120363410035450855@g.us")
-	lid := mustJID(t, "4782936427-1234567890@g.us")
-	dm := mustJID(t, "4915204107177@s.whatsapp.net")
-	mentions := []string{"4915204107177@s.whatsapp.net"}
-	text := "@Nura Biks lu ada update?"
+	nonLID := mustJID(t, "120363000000000001@g.us")
+	lid := mustJID(t, "254700000009-1234567890@g.us")
+	dm := mustJID(t, "254700000002@s.whatsapp.net")
+	mentions := []string{"254700000002@s.whatsapp.net"}
+	text := "@Sample Contact any update?"
 
 	if got := mentionWireText(nonLID, text, mentions); got != text {
 		t.Errorf("non-LID group: got %q, want unchanged %q", got, text)

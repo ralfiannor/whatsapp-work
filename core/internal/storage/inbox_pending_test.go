@@ -178,6 +178,7 @@ func TestMigrationV16DropsIneligiblePending(t *testing.T) {
 	if _, err := db.Exec(`
 		INSERT INTO local_message_state (message_id, done, snoozed_until, starred, priority)
 		SELECT id, 0, NULL, 0, 0 FROM messages WHERE true ON CONFLICT (message_id) DO NOTHING;
+		ALTER TABLE chats DROP COLUMN muted_until; -- v18 adds it again
 		DELETE FROM schema_migrations WHERE version >= 16;`); err != nil {
 		t.Fatal(err)
 	}

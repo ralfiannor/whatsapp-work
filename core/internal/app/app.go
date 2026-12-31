@@ -4,11 +4,13 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +49,7 @@ type App struct {
 	ownJID atomic.Value // string
 	mu     sync.Mutex
 	qr     *core.QRInfo
+	notice string // why WhatsApp refuses us (core.EventConnState)
 	sync   *core.SyncInfo
 	start  time.Time
 	// syncDoneTimer ends a stuck "syncing" state when the server's final
@@ -61,6 +64,7 @@ type App struct {
 	nameMu         sync.Mutex
 	nameResolveDue *time.Timer
 	groupPending   map[string]bool
+	groupAsked     map[string]time.Time // group → last answered subject query
 	groupWorkerOn  bool
 
 	memberMu      sync.Mutex
@@ -71,6 +75,13 @@ type App struct {
 	// automated WhatsApp profile queries.
 	picMu    sync.Mutex
 	picFetch map[string]picCacheEntry
+
+	// ingestMu serializes ingest with an account wipe; signedOut drops what
+	// the old account still has queued until a device is paired again.
+	ingestMu  sync.Mutex
+	signedOut bool
+
+	pinMu sync.Mutex // the pin limit is checked and used up in one step
 
 	runCtx context.Context // canceled when Run's ctx dies; used by delayed workers
 
@@ -94,11 +105,16 @@ func New(log *slog.Logger, st *storage.Store, wa core.WAClient, disp *events.Dis
 		log = slog.Default()
 	}
 	a := &App{log: log, store: st, wa: wa, disp: disp, start: time.Now(),
-		groupPending: map[string]bool{}, memberFetchAt: map[string]time.Time{},
+		groupPending: map[string]bool{}, groupAsked: map[string]time.Time{}, memberFetchAt: map[string]time.Time{},
 		picFetch: map[string]picCacheEntry{}}
 	a.syncDoneTimer = time.AfterFunc(time.Hour, a.syncQuietDone)
 	a.syncDoneTimer.Stop()
+	// A stored session connects right after startup: do not greet its owner
+	// with the login screen.
 	a.state.Store(core.StateLoggedOut)
+	if wa.LoggedIn() {
+		a.state.Store(core.StateConnecting)
+	}
 	a.ownJID.Store("")
 	a.markNamesPending() // first pass after connect resolves whatever history sync left unnamed
 	if jid := wa.OwnJID(); jid != "" {
@@ -153,6 +169,12 @@ var errMediaUnavailable = fmt.Errorf("media service unavailable")
 // ErrNotOwnMessage rejects delete-for-everyone attempts on rows the
 // account did not send (admin deletes are out of scope).
 var ErrNotOwnMessage = errors.New("app: not an own message")
+
+// Rejected sends: nothing reached WhatsApp.
+var (
+	ErrEmptyMessage  = errors.New("empty message")
+	ErrMediaTooLarge = errors.New("media too large (max 20 MB)")
+)
 
 // Run starts the ingest loop and a slow name-resolution ticker (the LID→PN
 // table refills organically from live traffic; old rows get rewritten as the
@@ -248,6 +270,15 @@ func (a *App) loop(ctx context.Context) {
 
 // ingest handles one normalized event: persist first, then emit.
 func (a *App) ingest(ctx context.Context, ev core.RawEvent) {
+	a.ingestMu.Lock()
+	defer a.ingestMu.Unlock()
+	if a.signedOut {
+		switch ev.(type) {
+		case core.EventConnState, core.EventQR, core.EventPairSuccess:
+		default:
+			return // queued before the logout: that account's data is wiped
+		}
+	}
 	switch e := ev.(type) {
 	case core.EventMessage:
 		a.ingestMessage(ctx, e)
@@ -258,8 +289,11 @@ func (a *App) ingest(ctx context.Context, ev core.RawEvent) {
 	case core.EventHistoryBatch:
 		a.ingestHistoryBatch(ctx, e)
 	case core.EventConnState:
-		a.setState(e.State, e.Reason)
+		a.setState(e)
 	case core.EventQR:
+		if a.State() != core.StateLinking {
+			return // the rotation timer outran the end of the link attempt
+		}
 		a.mu.Lock()
 		info := &core.QRInfo{Code: e.Code, ExpiresTS: e.ExpiresTS}
 		a.qr = info
@@ -311,12 +345,36 @@ func (a *App) ingest(ctx context.Context, ev core.RawEvent) {
 			return
 		}
 		a.markNamesPending() // new chat may still carry a fallback name
+		a.emitChatUpdated(ctx, e.Chat.JID) // a rename shows without a reload
 		if e.Chat.LastReadTS > 0 {
 			if err := a.store.MarkChatRead(ctx, e.Chat.JID, e.Chat.LastReadTS); err != nil {
 				a.ingestError("chat read pos", err)
 			}
 		}
+	case core.EventChatSettings:
+		// The chat's row can still be keyed by the other identity form,
+		// until the names pass folds it.
+		settings := slices.Clone(e.Settings)
+		for _, cs := range e.Settings {
+			if cs.JID = a.twinJID(ctx, cs.JID); cs.JID != "" {
+				settings = append(settings, cs)
+			}
+		}
+		if err := a.applyChatSettings(ctx, settings); err != nil {
+			a.ingestError("chat settings", err)
+		}
 	case core.EventPairSuccess:
+		a.signedOut = false
+		if prev, err := a.store.LastAccount(ctx); err != nil {
+			a.ingestError("last account", err)
+		} else if prev != "" && bareJID(prev) != bareJID(e.JID) {
+			// Another account than the stored chats belong to: keeping them
+			// would show, and answer, one person's chats as someone else.
+			a.log.Info("app: different account paired, wiping local data")
+			if err := a.wipeAccount(ctx); err != nil {
+				a.ingestError("wipe previous account", err)
+			}
+		}
 		a.ownJID.Store(e.JID)
 		if err := a.store.SetOwnJID(ctx, e.JID); err != nil {
 			a.ingestError("own jid", err)
@@ -357,21 +415,21 @@ func (a *App) ingestMessage(ctx context.Context, e core.EventMessage) {
 		a.emitChatUpdated(ctx, inc.Message.ChatJID)
 
 	case core.IncomingEdit:
-		if err := a.store.SetEdited(ctx, inc.Message.ChatJID, inc.Message.SenderJID,
-			inc.Message.MessageID, inc.Message.Text, inc.Message.EditedTS,
-			inc.Message.HasMention, inc.Message.MentionedJIDs); err != nil {
+		if err := a.applyEdit(ctx, inc.Message); err != nil {
 			a.ingestError("edit "+inc.Message.MessageID, err)
 			return
 		}
 		a.emitMessageUpdated(ctx, inc.Message.ChatJID, inc.Message.MessageID)
+		a.emitChatUpdated(ctx, inc.Message.ChatJID) // preview and mention badge
 
 	case core.IncomingRevoke:
-		if err := a.store.SetRevoked(ctx, inc.Revoke.ChatJID, inc.Revoke.MessageID,
-			inc.Revoke.SenderJID, inc.Revoke.Timestamp); err != nil {
+		if err := a.applyRevoke(ctx, inc.Revoke); err != nil {
 			a.ingestError("revoke "+inc.Revoke.MessageID, err)
 			return
 		}
 		a.emitMessageUpdated(ctx, inc.Revoke.ChatJID, inc.Revoke.MessageID)
+		a.emitChatUpdated(ctx, inc.Revoke.ChatJID) // preview and unread badge
+		a.emitInboxChanged("revoke")
 
 	case core.IncomingReaction:
 		a.ingestReaction(ctx, core.EventReaction{
@@ -382,6 +440,56 @@ func (a *App) ingestMessage(ctx context.Context, e core.EventMessage) {
 			Timestamp:       inc.Reaction.Timestamp,
 		})
 	}
+}
+
+// senderForms lists the identities a sender's rows can be stored under: a row
+// that landed before its LID was mapped keeps the @lid form until the next
+// names pass, while edits, revokes and reactions already arrive as the phone.
+func (a *App) senderForms(ctx context.Context, jid string) []string {
+	if twin := a.twinJID(ctx, jid); twin != "" {
+		return []string{jid, twin}
+	}
+	return []string{jid}
+}
+
+// twinJID is a person's other identity form: the phone JID of a @lid and the
+// other way round. Empty when unknown.
+func (a *App) twinJID(ctx context.Context, jid string) string {
+	if strings.HasSuffix(jid, "@lid") {
+		return a.wa.ResolveLIDs(ctx)[jid]
+	}
+	return a.wa.ResolvePhones(ctx)[jid]
+}
+
+func (a *App) applyEdit(ctx context.Context, m core.Message) error {
+	for _, sender := range a.senderForms(ctx, m.SenderJID) {
+		if err := a.store.SetEdited(ctx, m.ChatJID, sender, m.MessageID, m.Text, m.EditedTS,
+			m.HasMention, m.MentionedJIDs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *App) applyRevoke(ctx context.Context, r core.RevokeRef) error {
+	for _, sender := range a.senderForms(ctx, r.SenderJID) {
+		if err := a.store.SetRevoked(ctx, r.ChatJID, r.MessageID, sender, r.Timestamp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setReaction stores a person's one reaction to a message (emoji "" removes
+// it), whichever identity form an earlier one was stored under.
+func (a *App) setReaction(ctx context.Context, rowID int64, reactor, emoji string, ts int64) error {
+	forms := a.senderForms(ctx, reactor)
+	for _, twin := range forms[1:] {
+		if err := a.store.UpsertReaction(ctx, rowID, twin, "", ts); err != nil {
+			return err
+		}
+	}
+	return a.store.UpsertReaction(ctx, rowID, reactor, emoji, ts)
 }
 
 func (a *App) ingestReceipt(ctx context.Context, e core.EventReceipt) {
@@ -433,28 +541,8 @@ func (a *App) ingestHistoryBatch(ctx context.Context, e core.EventHistoryBatch) 
 
 	var batch []core.Message
 	for _, inc := range e.Items {
-		switch inc.Kind {
-		case core.IncomingNew:
+		if inc.Kind == core.IncomingNew {
 			batch = append(batch, inc.Message)
-		case core.IncomingEdit:
-			m := inc.Message
-			if err := a.store.SetEdited(ctx, m.ChatJID, m.SenderJID, m.MessageID, m.Text, m.EditedTS,
-				m.HasMention, m.MentionedJIDs); err != nil {
-				a.ingestError("history edit "+m.MessageID, err)
-			}
-		case core.IncomingRevoke:
-			r := inc.Revoke
-			if err := a.store.SetRevoked(ctx, r.ChatJID, r.MessageID, r.SenderJID, r.Timestamp); err != nil {
-				a.ingestError("history revoke "+r.MessageID, err)
-			}
-		case core.IncomingReaction:
-			a.ingestReaction(ctx, core.EventReaction{
-				ChatJID:         inc.Reaction.ChatJID,
-				TargetMessageID: inc.Reaction.TargetMessageID,
-				ReactorJID:      inc.Reaction.ReactorJID,
-				Emoji:           inc.Reaction.Emoji,
-				Timestamp:       inc.Reaction.Timestamp,
-			})
 		}
 	}
 	if len(batch) > 0 {
@@ -463,6 +551,30 @@ func (a *App) ingestHistoryBatch(ctx context.Context, e core.EventHistoryBatch) 
 			return
 		}
 		a.messagesIngested.Add(uint64(len(batch)))
+	}
+	// The rest changes messages of this very batch: it needs their rows.
+	var reactions []core.ReactionRef
+	for _, inc := range e.Items {
+		switch inc.Kind {
+		case core.IncomingEdit:
+			if err := a.applyEdit(ctx, inc.Message); err != nil {
+				a.ingestError("history edit "+inc.Message.MessageID, err)
+			}
+		case core.IncomingRevoke:
+			if err := a.applyRevoke(ctx, inc.Revoke); err != nil {
+				a.ingestError("history revoke "+inc.Revoke.MessageID, err)
+			}
+		case core.IncomingReaction:
+			reactions = append(reactions, inc.Reaction)
+		}
+	}
+	if len(reactions) > 0 {
+		lids, phones := a.wa.ResolveLIDs(ctx), a.wa.ResolvePhones(ctx)
+		if err := a.store.ApplyReactions(ctx, reactions, func(jid string) string {
+			return cmp.Or(lids[jid], phones[jid])
+		}); err != nil {
+			a.ingestError("history reactions "+chat.JID, err)
+		}
 	}
 	a.emitChatUpdated(ctx, chat.JID)
 }
@@ -478,7 +590,7 @@ func (a *App) ingestReaction(ctx context.Context, e core.EventReaction) {
 		}
 		return
 	}
-	if err := a.store.UpsertReaction(ctx, rowID, e.ReactorJID, e.Emoji, e.Timestamp); err != nil {
+	if err := a.setReaction(ctx, rowID, e.ReactorJID, e.Emoji, e.Timestamp); err != nil {
 		a.ingestError("reaction", err)
 		return
 	}
@@ -533,21 +645,10 @@ func (a *App) twinContacts(ctx context.Context, cs []core.Contact) []core.Contac
 	if len(cs) == 0 {
 		return cs
 	}
-	lidToPN := a.wa.ResolveLIDs(ctx)
-	if len(lidToPN) == 0 {
-		return cs
-	}
-	pnToLID := make(map[string]string, len(lidToPN))
-	for lid, pn := range lidToPN {
-		pnToLID[pn] = lid
-	}
 	out := cs
 	for _, c := range cs {
-		twin, ok := pnToLID[c.JID]
-		if !ok {
-			twin, ok = lidToPN[c.JID]
-		}
-		if !ok || twin == "" || twin == c.JID {
+		twin := a.twinJID(ctx, c.JID)
+		if twin == "" || twin == c.JID {
 			continue
 		}
 		t := c
@@ -579,9 +680,14 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func (a *App) setState(s core.ConnState, reason string) {
+func (a *App) setState(e core.EventConnState) {
+	s := e.State
 	prev, _ := a.state.Load().(core.ConnState)
 	a.state.Store(s)
+	a.mu.Lock()
+	changed := prev != s || a.notice != e.Notice
+	a.notice = e.Notice
+	a.mu.Unlock()
 	if s == core.StateConnected {
 		a.scheduleNameResolve()
 	}
@@ -590,8 +696,11 @@ func (a *App) setState(s core.ConnState, reason string) {
 		// exhausted, or the device was unlinked) — /session must not keep
 		// serving it or the login screen renders a scannable-looking code
 		// that can never pair.
+		// A sync cut short by the logout is over too.
+		a.syncDoneTimer.Stop()
 		a.mu.Lock()
 		a.qr = nil
+		a.sync = nil
 		a.mu.Unlock()
 	}
 	if s == core.StateConnected {
@@ -602,8 +711,12 @@ func (a *App) setState(s core.ConnState, reason string) {
 			a.ownJID.Store(jid)
 		}
 	}
-	if prev != s {
-		a.emit("connection.changed", map[string]any{"state": string(s), "reason": reason})
+	if changed {
+		data := map[string]any{"state": string(s), "reason": e.Reason}
+		if e.Notice != "" {
+			data["notice"] = e.Notice
+		}
+		a.emit("connection.changed", data)
 	}
 }
 
@@ -634,10 +747,9 @@ func (a *App) emitChatUpdated(ctx context.Context, chatJID string) {
 		a.log.Warn("app: skip chat.updated emit", "chat", chatJID, "err", err)
 		return
 	}
-	if c.Kind == core.KindDirect {
-		a.fillDirectLIDs(ctx, []core.Chat{*c})
-	}
-	a.emit("chat.updated", *c)
+	one := []core.Chat{*c}
+	a.fillDirectLIDs(ctx, one)
+	a.emit("chat.updated", one[0])
 }
 
 func (a *App) ingestError(what string, err error) {
@@ -741,11 +853,7 @@ func (a *App) resolveNames(ctx context.Context) {
 	} else {
 		log.Info("names stage", "stage", "fallbacks", "ms", time.Since(tFallback).Milliseconds(), "chats", len(fallbacks))
 		for chatJID, pn := range fallbacks {
-			if err := a.store.RenameChat(ctx, chatJID, fallbackName(pn, core.KindDirect)); err != nil {
-				a.ingestError("fallback rename "+chatJID, err)
-			} else {
-				a.emitChatUpdated(ctx, chatJID)
-			}
+			a.renameChat(ctx, chatJID, fallbackName(pn, core.KindDirect))
 		}
 	}
 
@@ -755,7 +863,7 @@ func (a *App) resolveNames(ctx context.Context) {
 		return
 	}
 	for _, c := range chats {
-		if !needsName(c.DisplayName) {
+		if !needsName(c) {
 			continue
 		}
 		if c.Kind == core.KindGroup {
@@ -770,13 +878,7 @@ func (a *App) resolveNames(ctx context.Context) {
 		}
 		if name == "" {
 			// No contact entry at all (common for business accounts). A
-			// canonical phone form beats a masked "@•••" identifier — but
-			// needsName rejects identifier forms by design, so rename
-			// directly instead of flowing through the gate below. Chats
-			// already carrying a real (push) name are left alone.
-			if !needsName(c.DisplayName) {
-				continue
-			}
+			// canonical phone form beats a masked "•••" identifier.
 			pn, ok := lidToPN[c.JID]
 			if !ok || pn == "" {
 				if strings.HasSuffix(c.JID, "@lid") {
@@ -784,26 +886,16 @@ func (a *App) resolveNames(ctx context.Context) {
 				}
 				pn = c.JID
 			}
-			if err := a.store.RenameChat(ctx, c.JID, fallbackName(pn, core.KindDirect)); err != nil {
-				a.ingestError("rename "+c.JID, err)
-			} else {
-				a.emitChatUpdated(ctx, c.JID)
-			}
-			continue
+			name = fallbackName(pn, core.KindDirect)
 		}
-		if err := a.store.RenameChat(ctx, c.JID, name); err != nil {
-			a.ingestError("rename "+c.JID, err)
-			continue
-		}
-		a.emitChatUpdated(ctx, c.JID)
+		a.renameChat(ctx, c.JID, name)
 	}
 	// Business-name pass (once per launch): chats still carrying masked or
 	// phone-form titles have no push name anywhere — the usync directory is
 	// the last source (verified business names). Batched + throttled: this
 	// is a network call, not a DB read.
-	if !a.usyncNamesDone.Load() {
+	if !a.usyncNamesDone.Load() && a.usyncNamePass(ctx, log, lidToPN) {
 		a.usyncNamesDone.Store(true)
-		a.usyncNamePass(ctx, log, lidToPN)
 	}
 
 	// Canonicalize LID senders already stored while the mapping was empty.
@@ -826,7 +918,7 @@ func (a *App) resolveNames(ctx context.Context) {
 			// The LID row is gone server-side (SQLite is truth) — clients
 			// holding a stale copy must drop it, or every fold shows two
 			// threads for one contact.
-			a.emit("chat.removed", map[string]any{"jid": lid})
+			a.emit("chat.removed", map[string]any{"jid": lid, "merged_into": pn})
 			a.emitChatUpdated(ctx, pn)
 		}
 	}
@@ -843,10 +935,12 @@ const (
 )
 
 // usyncNamePass titles direct chats whose name never resolved (business
-// senders withhold push names) via the usync verified-name directory.
-func (a *App) usyncNamePass(ctx context.Context, log *slog.Logger, lidToPN map[string]string) {
+// senders withhold push names) via the usync verified-name directory. It
+// reports whether this launch's pass is used up: a pass with nothing to ask
+// yet (offline, or before the first history sync) leaves it for later.
+func (a *App) usyncNamePass(ctx context.Context, log *slog.Logger, lidToPN map[string]string) bool {
 	if a.State() != core.StateConnected {
-		return
+		return false
 	}
 	// A rate-limit answer is a signal to stop asking, across restarts: the
 	// pass runs once per launch, and on an account WhatsApp already throttles
@@ -854,18 +948,18 @@ func (a *App) usyncNamePass(ctx context.Context, log *slog.Logger, lidToPN map[s
 	if v, err := a.store.Setting(ctx, usyncBackoffKey); err == nil {
 		if until, _ := strconv.ParseInt(v, 10, 64); time.Now().Unix() < until {
 			log.Info("names stage", "stage", "usync", "skipped", "rate-limit backoff", "until", until)
-			return
+			return true
 		}
 	}
 	chats, err := a.store.ListChatsForNames(ctx)
 	if err != nil {
 		a.ingestError("usync names: list chats", err)
-		return
+		return false
 	}
 	chatByPN := map[string]string{} // pn jid -> chat jid
 	var order []string
 	for _, c := range chats {
-		if c.Kind != core.KindDirect || !needsName(c.DisplayName) {
+		if c.Kind != core.KindDirect || !needsName(c) {
 			continue
 		}
 		pn := lidToPN[c.JID]
@@ -881,7 +975,7 @@ func (a *App) usyncNamePass(ctx context.Context, log *slog.Logger, lidToPN map[s
 		chatByPN[pn] = c.JID
 	}
 	if len(order) == 0 {
-		return
+		return false
 	}
 	const batch = 50
 	for i := 0; i < len(order); i += batch {
@@ -893,18 +987,18 @@ func (a *App) usyncNamePass(ctx context.Context, log *slog.Logger, lidToPN map[s
 				a.ingestError("usync names: persist backoff", err)
 			}
 			log.Warn("names stage", "stage", "usync", "rate_limited_until", until)
-			return
+			return true
 		}
 		if err != nil {
 			a.ingestError("usync names", err)
-			return // network trouble: stop, retry next launch
+			return true // network trouble: stop, retry next launch
 		}
 		for pn, name := range names {
 			chatJID := chatByPN[pn]
 			if chatJID == "" {
 				continue
 			}
-			if err := a.store.RenameChat(ctx, chatJID, name); err != nil {
+			if _, err := a.store.RenameChat(ctx, chatJID, name); err != nil {
 				a.ingestError("usync rename "+chatJID, err)
 				continue
 			}
@@ -922,20 +1016,34 @@ func (a *App) usyncNamePass(ctx context.Context, log *slog.Logger, lidToPN map[s
 		}
 	}
 	log.Info("names stage", "stage", "usync", "queried", len(order))
+	return true
 }
 
-// needsName reports whether a display name is still a fallback, not a real one.
-func needsName(name string) bool {
-	return name == "" ||
-		strings.HasPrefix(name, "+") ||
-		strings.HasPrefix(name, "Group ") ||
-		strings.Contains(name, "@")
+// needsName reports whether a chat still shows a fallback, not a real name.
+// renameChat stores a resolved name and tells the UI, but only about a real
+// change: a chat titled with a phone number comes by on every pass, and each
+// event costs the UI a render.
+func (a *App) renameChat(ctx context.Context, jid, name string) {
+	changed, err := a.store.RenameChat(ctx, jid, name)
+	if err != nil {
+		a.ingestError("rename "+jid, err)
+	} else if changed {
+		a.emitChatUpdated(ctx, jid)
+	}
+}
+
+func needsName(c core.Chat) bool {
+	return core.IsFallbackName(c.DisplayName, c.JID, c.Kind)
 }
 
 func (a *App) enqueueGroup(ctx context.Context, jid string) {
 	a.nameMu.Lock()
 	defer a.nameMu.Unlock()
-	a.groupPending[jid] = true
+	// A group we left never answers with a name, and passes run hundreds of
+	// times a day: ask WhatsApp about one group at most once an hour.
+	if time.Since(a.groupAsked[jid]) > time.Hour {
+		a.groupPending[jid] = true
+	}
 }
 
 func (a *App) kickGroupWorker(ctx context.Context) {
@@ -951,11 +1059,6 @@ func (a *App) kickGroupWorker(ctx context.Context) {
 
 // groupWorker renames unnamed groups, throttled to be gentle on the API.
 func (a *App) groupWorker(ctx context.Context) {
-	defer func() {
-		a.nameMu.Lock()
-		a.groupWorkerOn = false
-		a.nameMu.Unlock()
-	}()
 	for {
 		a.nameMu.Lock()
 		var jid string
@@ -965,6 +1068,10 @@ func (a *App) groupWorker(ctx context.Context) {
 		}
 		if jid != "" {
 			delete(a.groupPending, jid)
+		} else {
+			// Under the same lock as the check: a group enqueued right after
+			// it starts the next worker.
+			a.groupWorkerOn = false
 		}
 		a.nameMu.Unlock()
 		if jid == "" {
@@ -973,15 +1080,14 @@ func (a *App) groupWorker(ctx context.Context) {
 		name, err := a.wa.GroupInfoName(ctx, jid)
 		if err != nil {
 			a.log.Warn("app: group name fetch failed", "chat", jid, "err", err)
-			time.Sleep(500 * time.Millisecond)
-			continue
+		}
+		if err == nil || a.State() == core.StateConnected {
+			a.nameMu.Lock()
+			a.groupAsked[jid] = time.Now()
+			a.nameMu.Unlock()
 		}
 		if name != "" {
-			if err := a.store.RenameChat(ctx, jid, name); err != nil {
-				a.log.Warn("app: group rename write failed", "chat", jid, "err", err)
-			} else {
-				a.emitChatUpdated(ctx, jid)
-			}
+			a.renameChat(ctx, jid, name)
 		}
 		time.Sleep(400 * time.Millisecond) // 2.5 groups/s ceiling
 	}
@@ -1006,7 +1112,7 @@ func (a *App) Session(ctx context.Context) core.SessionInfo {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	acc, _ := a.ownJID.Load().(string)
-	info := core.SessionInfo{State: a.State(), Account: acc}
+	info := core.SessionInfo{State: a.State(), Notice: a.notice, Account: acc}
 	if info.State == core.StateLoggedOut {
 		info.Account = ""
 	}
@@ -1017,7 +1123,7 @@ func (a *App) Session(ctx context.Context) core.SessionInfo {
 
 // StartLink begins QR linked-device login.
 func (a *App) StartLink(ctx context.Context) error {
-	if a.wa.LoggedIn() {
+	if a.State() == core.StateConnected {
 		return fmt.Errorf("already logged in")
 	}
 	return a.wa.StartQRLogin(ctx)
@@ -1028,32 +1134,62 @@ func (a *App) Logout(ctx context.Context) error {
 	if err := a.wa.Logout(ctx); err != nil {
 		return err
 	}
+	// The session is gone: finish the wipe even if the caller gave up.
+	ctx = context.WithoutCancel(ctx)
+	a.ingestMu.Lock()
+	defer a.ingestMu.Unlock()
+	a.signedOut = true
+	if err := a.wipeAccount(ctx); err != nil {
+		return fmt.Errorf("app: wipe after logout: %w", err)
+	}
+	a.setState(core.EventConnState{State: core.StateLoggedOut, Reason: "logout"})
+	return nil
+}
+
+// wipeAccount deletes one account's local data. Caller holds ingestMu.
+func (a *App) wipeAccount(ctx context.Context) error {
 	a.ownJID.Store("")
 	if a.media != nil {
 		if err := a.media.ClearAll(ctx); err != nil {
-			a.log.Warn("app: media cache wipe after logout", "err", err)
+			a.log.Warn("app: media cache wipe", "err", err)
 		}
 	}
-	if err := a.store.Wipe(ctx); err != nil {
-		return fmt.Errorf("app: wipe after logout: %w", err)
-	}
-	a.setState(core.StateLoggedOut, "logout")
-	return nil
+	a.memberMu.Lock()
+	clear(a.memberFetchAt)
+	a.memberMu.Unlock()
+	a.picMu.Lock()
+	clear(a.picFetch)
+	a.picMu.Unlock()
+	a.nameMu.Lock()
+	clear(a.groupPending)
+	clear(a.groupAsked)
+	a.nameMu.Unlock()
+	a.usyncNamesDone.Store(false)
+	return a.store.Wipe(ctx)
+}
+
+// bareJID drops the device part ("user:9@server" → "user@server").
+func bareJID(jid string) string {
+	user, server, _ := strings.Cut(jid, "@")
+	user, _, _ = strings.Cut(user, ":")
+	return user + "@" + server
 }
 
 // SendMedia sends an image/video/audio/document with an optional caption,
 // persists the outgoing row with re-download material, and emits events.
-func (a *App) SendMedia(ctx context.Context, chatJID string, data []byte, mime, filename, caption string, reply *core.ReplyRef) (*core.Message, error) {
+func (a *App) SendMedia(ctx context.Context, chatJID string, data []byte, mime, filename, caption string, reply *core.ReplyRef, mentioned []string) (*core.Message, error) {
 	if len(data) == 0 {
-		return nil, fmt.Errorf("empty media")
+		return nil, ErrEmptyMessage
 	}
 	if len(data) > 20<<20 {
-		return nil, fmt.Errorf("media too large (max 20 MB)")
+		return nil, ErrMediaTooLarge
 	}
-	ack, md, err := a.wa.SendMedia(ctx, chatJID, data, mime, filename, caption, reply)
+	mentioned = sanitizeMentions(mentioned)
+	ack, md, err := a.wa.SendMedia(ctx, chatJID, data, mime, filename, caption, reply, mentioned)
 	if err != nil {
 		return nil, err
 	}
+	ctx = context.WithoutCancel(ctx) // it is sent: the row must exist
 	m := &core.Message{
 		MessageID:     ack.MessageID,
 		ChatJID:       chatJID,
@@ -1064,7 +1200,7 @@ func (a *App) SendMedia(ctx context.Context, chatJID string, data []byte, mime, 
 		Text:          caption,
 		ReceiptStatus: "sent",
 		Source:        "live",
-		MentionedJIDs: []string{},
+		MentionedJIDs: mentioned,
 		Media:         md,
 	}
 	switch md.Kind {
@@ -1079,10 +1215,7 @@ func (a *App) SendMedia(ctx context.Context, chatJID string, data []byte, mime, 
 	default:
 		m.Kind = core.KindText
 	}
-	if reply != nil {
-		m.ReplyToID = reply.ID
-		m.ReplyToSender = reply.Sender
-	}
+	a.fillReplyRef(ctx, m, reply)
 	a.ensureChatFor(ctx, m)
 	if _, err := a.store.InsertMessage(ctx, m); err != nil {
 		return nil, err
@@ -1104,20 +1237,13 @@ func (a *App) Chats(ctx context.Context, limit int, cursor int64, cursorJID stri
 }
 
 // fillDirectLIDs stamps each direct chat with the peer's @lid twin from the
-// lid map (reverse of ResolveLIDs). The DM header shows both identity forms;
+// lid map. The DM header shows both identity forms;
 // the data rides the chat row so no extra round trip is needed.
 func (a *App) fillDirectLIDs(ctx context.Context, chats []core.Chat) {
-	lidToPN := a.wa.ResolveLIDs(ctx)
-	if len(lidToPN) == 0 {
-		return
-	}
-	rev := make(map[string]string, len(lidToPN))
-	for lid, pn := range lidToPN {
-		rev[pn] = lid
-	}
+	phones := a.wa.ResolvePhones(ctx)
 	for i := range chats {
 		if chats[i].Kind == core.KindDirect && chats[i].LID == "" {
-			chats[i].LID = rev[chats[i].JID]
+			chats[i].LID = phones[chats[i].JID]
 		}
 	}
 }
@@ -1131,13 +1257,14 @@ func (a *App) ChatMessages(ctx context.Context, chatJID string, beforeTS, before
 // outgoing row as "sent", and returns it.
 func (a *App) SendText(ctx context.Context, chatJID, text string, reply *core.ReplyRef, mentioned []string) (*core.Message, error) {
 	if strings.TrimSpace(text) == "" {
-		return nil, fmt.Errorf("empty message")
+		return nil, ErrEmptyMessage
 	}
 	mentioned = sanitizeMentions(mentioned)
 	ack, err := a.wa.SendText(ctx, chatJID, text, reply, mentioned)
 	if err != nil {
 		return nil, err
 	}
+	ctx = context.WithoutCancel(ctx) // it is sent: the row must exist
 	m := &core.Message{
 		MessageID:     ack.MessageID,
 		ChatJID:       chatJID,
@@ -1153,18 +1280,7 @@ func (a *App) SendText(ctx context.Context, chatJID, text string, reply *core.Re
 	if m.MentionedJIDs == nil {
 		m.MentionedJIDs = []string{}
 	}
-	if reply != nil {
-		m.ReplyToID = reply.ID
-		m.ReplyToSender = reply.Sender
-		// Quote preview for the sender's own transcript: the wire carries
-		// only the reference — without this lookup the outgoing row had an
-		// empty quoted_text and the reply looked "not working" locally.
-		if q, qErr := a.store.QuotedTextOf(ctx, chatJID, reply.ID); qErr == nil && q != "" {
-			m.QuotedText = q
-		} else if qErr != nil {
-			a.log.Warn("app: quoted text lookup", "chat", chatJID, "err", qErr)
-		}
-	}
+	a.fillReplyRef(ctx, m, reply)
 	a.ensureChatFor(ctx, m)
 	if _, err := a.store.InsertMessage(ctx, m); err != nil {
 		return nil, err
@@ -1173,6 +1289,23 @@ func (a *App) SendText(ctx context.Context, chatJID, text string, reply *core.Re
 	a.emitMessageEvent("message.received", m)
 	a.emitChatUpdated(ctx, chatJID)
 	return m, nil
+}
+
+// fillReplyRef links an outgoing row to the message it replies to.
+func (a *App) fillReplyRef(ctx context.Context, m *core.Message, reply *core.ReplyRef) {
+	if reply == nil {
+		return
+	}
+	m.ReplyToID = reply.ID
+	m.ReplyToSender = reply.Sender
+	// Quote preview for the sender's own transcript: the wire carries
+	// only the reference — without this lookup the outgoing row had an
+	// empty quoted_text and the reply looked "not working" locally.
+	if q, qErr := a.store.QuotedTextOf(ctx, m.ChatJID, reply.ID); qErr == nil && q != "" {
+		m.QuotedText = q
+	} else if qErr != nil {
+		a.log.Warn("app: quoted text lookup", "chat", m.ChatJID, "err", qErr)
+	}
 }
 
 // React adds or removes (emoji == "") a reaction on a local message row.
@@ -1187,21 +1320,11 @@ func (a *App) React(ctx context.Context, rowID int64, emoji string) error {
 	}, emoji); err != nil {
 		return err
 	}
-	if err := a.store.UpsertReaction(ctx, rowID, own, emoji, time.Now().Unix()); err != nil {
+	// Clears the @lid twin of our JID too: a reaction sent from a
+	// LID-addressed context (or ingested by an older build) sits under that
+	// form, and leaving it keeps the chip toggling forever.
+	if err := a.setReaction(ctx, rowID, own, emoji, time.Now().Unix()); err != nil {
 		return err
-	}
-	if emoji == "" {
-		// Removal must also clear the @lid twin of our JID: reactions we
-		// sent from a LID-addressed context (or an older build ingested)
-		// are stored under that form, and deleting only the phone row
-		// leaves the chip toggling forever.
-		for lid, pn := range a.wa.ResolveLIDs(ctx) {
-			if pn == own {
-				if err := a.store.UpsertReaction(ctx, rowID, lid, "", time.Now().Unix()); err != nil {
-					return err
-				}
-			}
-		}
 	}
 	a.emitMessageUpdated(ctx, m.ChatJID, m.MessageID)
 	a.emit("reaction.received", map[string]any{
@@ -1269,18 +1392,18 @@ func (a *App) MarkChatRead(ctx context.Context, chatJID string, sendReceipt bool
 			maxTS = u.TS
 		}
 	}
-	markFailed := false
+	var failed error
 	for sender, ids := range bySender {
 		if err := a.wa.MarkRead(ctx, chatJID, sender, ids); err != nil {
 			// Keep the local unread position: advancing would drop these IDs
 			// from UnreadIncoming forever and the receipt send is never
 			// retried. The next mark-read attempt covers them again.
-			markFailed = true
+			failed = err
 			a.log.Warn("app: mark read failed; keeping local unread", "chat", chatJID, "err", err)
 		}
 	}
-	if markFailed {
-		return nil
+	if failed != nil {
+		return fmt.Errorf("app: mark read: %w", failed) // success would let the client drop the badge
 	}
 	if err := a.store.MarkChatRead(ctx, chatJID, maxTS); err != nil {
 		return err
@@ -1298,18 +1421,11 @@ func (a *App) Profile(ctx context.Context, jid, groupJID string) (*core.UserProf
 	// the @lid form when we know that, whatever the caller passed in.
 	if strings.HasSuffix(jid, "@lid") {
 		p.LID = jid
-		if lidToPN := a.wa.ResolveLIDs(ctx); lidToPN != nil {
-			if pn, ok := lidToPN[jid]; ok {
-				p.JID = pn
-			}
+		if pn := a.twinJID(ctx, jid); pn != "" {
+			p.JID = pn
 		}
-	} else if lidToPN := a.wa.ResolveLIDs(ctx); lidToPN != nil {
-		for lid, pn := range lidToPN {
-			if pn == jid {
-				p.LID = lid
-				break
-			}
-		}
+	} else {
+		p.LID = a.twinJID(ctx, jid)
 	}
 	if c, err := a.store.GetContact(ctx, p.JID); err == nil {
 		p.FullName, p.PushName, p.BusinessName = c.FullName, c.PushName, c.BusinessName
@@ -1374,37 +1490,28 @@ func sanitizeMentions(jids []string) []string {
 // ContactIdentity resolves a jid to its PN↔LID pair via the learned lid
 // map (no network). Either field is empty when the twin is unknown.
 func (a *App) ContactIdentity(_ context.Context, jid string) core.ContactIdentity {
-	out := core.ContactIdentity{JID: jid}
-	lidToPN := a.wa.ResolveLIDs(context.Background())
-	if strings.HasSuffix(jid, "@lid") {
-		if pn, ok := lidToPN[jid]; ok && pn != "" {
-			out.JID = pn
-			out.LID = jid
-		}
-		return out
+	twin := a.twinJID(context.Background(), jid)
+	if twin != "" && strings.HasSuffix(jid, "@lid") {
+		return core.ContactIdentity{JID: twin, LID: jid}
 	}
-	for lid, pn := range lidToPN {
-		if pn == jid {
-			out.LID = lid
-			break
-		}
-	}
-	return out
+	return core.ContactIdentity{JID: jid, LID: twin}
 }
 
 // Search runs local FTS + chat/contact search.
 func (a *App) Search(ctx context.Context, q string, limit int) (core.SearchResult, error) {
-	res := core.SearchResult{}
+	// Never nil: the client decodes arrays, and a part that failed below
+	// must not take the parts that worked down with it.
+	res := core.SearchResult{Messages: []core.SearchHit{}, Contacts: []core.Contact{}, Chats: []core.Chat{}}
 	msgs, err := a.store.SearchMessages(ctx, q, limit)
 	if err != nil {
 		return res, err
 	}
-	res.Messages = msgs
+	res.Messages = append(res.Messages, msgs...)
 	contacts, err := a.store.ListContacts(ctx, q, limit)
 	if err != nil {
 		a.log.Warn("app: search contacts degraded", "err", err)
 	} else {
-		res.Contacts = contacts
+		res.Contacts = append(res.Contacts, contacts...)
 	}
 	// Chat-name matching scans the whole chats table (LIKE over display
 	// name; ListChats clamps limits, so this is a dedicated store method).
@@ -1416,7 +1523,7 @@ func (a *App) Search(ctx context.Context, q string, limit int) (core.SearchResul
 	if err != nil {
 		a.log.Warn("app: search chats degraded", "err", err)
 	} else {
-		res.Chats = chats
+		res.Chats = append(res.Chats, chats...)
 	}
 	return res, nil
 }
@@ -1438,6 +1545,7 @@ func (a *App) GroupMembers(ctx context.Context, groupJID string) ([]core.GroupMe
 
 	if fresh {
 		if cached, err := a.store.GetGroupMembers(ctx, groupJID); err == nil && len(cached) > 0 {
+			a.fillMemberLIDs(ctx, cached)
 			return cached, nil
 		}
 	}
@@ -1447,6 +1555,7 @@ func (a *App) GroupMembers(ctx context.Context, groupJID string) ([]core.GroupMe
 		if cached, cerr := a.store.GetGroupMembers(ctx, groupJID); cerr == nil && len(cached) > 0 {
 			a.log.Warn("app: group members fetch failed, serving stale cache",
 				"group", groupJID, "err", err)
+			a.fillMemberLIDs(ctx, cached)
 			return cached, nil
 		}
 		return nil, err
@@ -1461,6 +1570,16 @@ func (a *App) GroupMembers(ctx context.Context, groupJID string) ([]core.GroupMe
 	a.memberFetchAt[groupJID] = time.Now()
 	a.memberMu.Unlock()
 	return members, nil
+}
+
+// fillMemberLIDs adds the @lid form, which the member cache does not store.
+func (a *App) fillMemberLIDs(ctx context.Context, members []core.GroupMember) {
+	phones := a.wa.ResolvePhones(ctx)
+	for i := range members {
+		if members[i].LID == "" {
+			members[i].LID = phones[members[i].JID]
+		}
+	}
 }
 
 // ---- work inbox (v0.2) ----
@@ -1498,10 +1617,20 @@ func (a *App) armSnoozeWake() {
 	}
 	// The inbox shows an item once snoozed_until <= now in whole seconds:
 	// fire just inside the deadline's second.
-	wait := time.Until(time.Unix(next, 0)) + 500*time.Millisecond
+	// Far deadlines wait in steps: past ~292 years the duration overflows
+	// and the timer would fire at once, forever.
+	const maxWait = 24 * time.Hour
+	wait := maxWait
+	if next-time.Now().Unix() < int64(maxWait/time.Second) {
+		wait = time.Until(time.Unix(next, 0)) + 500*time.Millisecond
+	}
 	a.snoozeWake = time.AfterFunc(wait, func() {
 		if ctx.Err() != nil {
 			return // shut down: the dispatcher's channels are closed
+		}
+		if time.Now().Unix() < next {
+			a.armSnoozeWake()
+			return
 		}
 		a.emitInboxChanged("snooze_expired")
 	})
