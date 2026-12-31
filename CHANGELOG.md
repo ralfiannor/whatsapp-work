@@ -8,6 +8,71 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 
 ## [Unreleased]
 
+### Added
+
+- Mute and pin chats from the chat list's context menu. Both sync with the
+  phone in either direction: chats already muted or pinned there show up
+  after the first connect, muted chats stop notifying, and pinned chats stay
+  on top. Mutes last 8 hours, 1 week, or until unmuted; pins keep
+  WhatsApp's limit of 3. A one-time migration (v18) runs at first launch.
+- Mentions in the caption of a photo, video or document reach the people
+  they name.
+- Reactions on older messages arrive with the history sync.
+- A banner says why when WhatsApp refuses the account (temporary ban) or the
+  version of the app.
+
+### Changed
+
+- Update whatsmeow to 2026-12-22 (with its dependencies). Building the core
+  now uses Go 1.26.12.
+- Receiving messages costs about half the CPU time in the core, and a burst
+  of events updates the window at most four times per second instead of once
+  per event. A repeated history sync writes only what changed. Numbers in
+  `docs/performance.md`.
+- Linking a different WhatsApp account deletes the previous account's local
+  data. Linking the same account again keeps it.
+
+### Fixed
+
+- An event emitted while a client's WebSocket was still being upgraded
+  could be lost without a sequence gap to reveal it. Events dropped under
+  load now show up as a gap too.
+- Sending:
+  - Text that was on its way when the core stopped stays in the chat as
+    failed, with Retry, instead of disappearing. Sending while the core is
+    down keeps the draft.
+  - A send, upload or download that outlives the app's request is still
+    recorded, so it no longer looks unsent.
+  - Retrying a failed message keeps its mentions. Picking "@Ann Lee" no
+    longer also mentions "Ann".
+  - Captions and file names keep `+` and `;`.
+- Reading:
+  - Unread badges clear when the chat was read on the phone while the app
+    was offline, and a chat list fetched before a read no longer undoes it.
+  - After missed messages the transcript no longer hides a gap between old
+    and new pages. Jumping to a message works inside an already open chat.
+  - The unread divider moves on after it was read, and "next unread" visits
+    every unread chat.
+- A temporary ban or an outdated version no longer unlinks this Mac: the
+  chats stay, and the app connects again once WhatsApp accepts it.
+- A chat that moves from a hidden ID to its phone number stays open and
+  keeps its draft.
+- Text: `snake_case`, `2*3*4` and links with underscores are no longer
+  treated as formatting; ``` blocks and combined formats (`*_both_*`) are
+  supported; mentions are matched by number instead of by order; document
+  captions are shown.
+- Notifications respect mute for chats the current filter hides, use the
+  chat's name for the first message of a new chat, and open the right chat
+  when clicked. An open chat notifies while the app is in the background.
+  Logging out removes the notifications of that account.
+- Media whose cached file was deleted is downloaded again.
+- A core that keeps crashing right after startup backs off instead of
+  restarting every second, and bad flags no longer exit with the code for
+  "already running".
+- Notes with Windows line endings render and toggle correctly. Undo in the
+  composer no longer brings back another chat's draft. Edit > Select All is
+  available.
+
 ### Planned
 
 - Appearance preferences (themes, typography) and adaptive member panel.
@@ -15,7 +80,7 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
   validation checklist.
 - UI performance baseline on a live account (Instruments: cold start,
   chat switch, scroll) — the gate before further visual changes.
-- Mute / pin / archive wiring (columns exist, no UI yet).
+- Archive wiring (column exists, no UI yet).
 - Signed & notarized builds (until then, releases are ad-hoc signed;
   see each release's install notes).
 - Per-chat notification rules, media cache management UI, inbox-zero

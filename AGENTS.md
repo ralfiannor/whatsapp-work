@@ -81,6 +81,9 @@ once; don't repeat it — use `errors.Is(err, whatsmeow.Err...)`.)
 implementing `core.WAClient`. When the port changes, update both fakes
 (`internal/app/app_test.go`, `internal/ipc/server_test.go`).
 
+**Identity maps:** `ResolveLIDs` / `ResolvePhones` return shared maps: read
+only, clone before adding a pair, and never range over them per message.
+
 **Concurrency:** ingest runs on ONE goroutine (total order, persist before
 fan-out). Timers that can outlive shutdown must check `runCtx.Err()`
 before emitting (dispatcher channels close on shutdown). Shared flags use
@@ -100,6 +103,8 @@ in a request path is a bug. Full-scan diagnostics (COUNT/GROUP BY) are for
   the audit only, never a request path.
 - Migrations are append-only entries in `internal/storage/migrations.go`,
   in one transaction, tracked in `schema_migrations`.
+- Every login delivers the full history again: a write in the history path
+  must be a no-op for unchanged rows (`redeliverTx`, `ApplyReactions`).
 - Unread counters are denormalized but self-healing:
   `RecomputeUnreadCounters` runs at startup; live ingest maintains them
   between restarts. If you add a counter, add it to the recompute.
@@ -154,6 +159,11 @@ in a request path is a bug. Full-scan diagnostics (COUNT/GROUP BY) are for
   in LID-addressed groups — prefer `PhoneNumber` when whatsmeow provides
   it, resolve labels via `nickColorKey` (name-stable, not JID-stable) for
   coloring.
+
+- WS events go through `EventBatcher` and are applied once per batch. Do
+  per-batch work (chat sort, Dock badge, row updates) in
+  `apply(_ events:)`, never per event, and flush the batcher before reading
+  state that a queued event may still change.
 
 ## Protocol / IPC rules
 

@@ -24,7 +24,8 @@ GET /healthz
         "stats":{"messages_ingested":10,"ingest_errors":0,"events_dropped":0}}
 ```
 
-States: `logged_out` · `linking` · `connecting` · `connected` · `offline`.
+States: `logged_out` · `linking` · `connecting` · `connected` · `offline`. With a stored session the
+core starts in `connecting`, not `logged_out`.
 
 ```
 GET /session
@@ -35,7 +36,7 @@ GET /session
 ```
 
 ```
-POST /session/link        {"mode":"qr"}          # starts QR login (only from logged_out)
+POST /session/link        {"mode":"qr"}          # starts QR login · 409 when already connected
 POST /session/logout      → 204                  # WhatsApp logout + local wipe, state → logged_out
 ```
 
@@ -51,8 +52,23 @@ GET /chats?limit=50&cursor=<last_message_ts>,<last_jid>&filter=all|unread|mentio
         "next_cursor":"1724…" | null}
 ```
 
-Order: `last_message_ts DESC`, pinned first (v0.1: time order only). Cursor is opaque — pass back
-verbatim.
+Order: `last_message_ts DESC`. The first page of the `all` filter puts every pinned chat in front,
+on top of `limit`, wherever it sits in time order; later pages can repeat a pinned chat at its
+time-order position. Cursor is opaque — pass back verbatim.
+
+`muted_until` (unix seconds, omitted when never muted) is the mute deadline; `253402300799`
+(9999-12-31) means "until unmuted". `is_muted` is that deadline compared to the clock when the row
+was sent. A timed mute ends without an event, so clients compare `muted_until` themselves.
+
+```
+POST /chats/{jid}/mute  {"muted":true,"until":<unix seconds>}   # until omitted/0 = no end
+POST /chats/{jid}/pin   {"pinned":true|false}
+→ 204 | 400 until not in the future | 404 no such chat | 409 pin_limit (3 chats already pinned)
+```
+
+Both change the account's settings on WhatsApp (app state, synced to the phone and every linked
+device) and are stored locally only after WhatsApp accepted them. Changes made on another device
+arrive as `chat.updated`.
 
 ```
 GET /chats/{jid}/messages?before=<cursor>&limit=50
@@ -67,6 +83,7 @@ POST /chats/{jid}/read?send_receipt=true|false
 → 204        # marks chat read locally + sends the WhatsApp read receipt
              # for unread incoming ids; send_receipt=false skips the receipt
              # (privacy mode for direct chats). Default: true.
+             # 500 when a receipt could not be sent
 ```
 
 ### Messages
@@ -91,7 +108,7 @@ POST /chats/{jid}/read?send_receipt=true|false
   "revoked": false,
   "forwarded": false,
   "edited_ts": 0,                // nonzero when the message was edited
-  "reactions": [],               // [{reactor_jid, emoji}] (GET lists only)
+  "reactions": [],               // [{reactor_jid, emoji}], omitted when there are none
   "starred": false,               // local work state (LEFT JOIN local_message_state)
   "done": false,                  // local work state; true hides the row from /inbox
   "media": { "id":"…","kind":"image","mime":"image/jpeg","size":183241,
@@ -105,6 +122,7 @@ POST /messages                  {"chat_jid":"…","text":"…",
                                  "reply_to":{"id":"…","sender":"…"}?,
                                  "mentioned_jids":["…"]?}
 → 201 Message                   // persisted as sent (receipt_status="sent")
+→ 400 missing chat_jid/text, or nothing to send
 
 POST /messages/{rowid}/react    {"emoji":"✅"}   // "" removes the reaction
 → 204
@@ -113,11 +131,17 @@ POST /messages/{id}/delete
 → 204        # revokes the caller's own message for everyone (delete-for-everyone)
              # 404 unknown row · 400 not an own message
 
-POST /chats/{jid}/media?kind=image&mime=image/jpeg&filename=…[&caption=…]
-  body: raw bytes (≤ 20 MiB)    // reply context via `reply_id` /
-                                 // `reply_sender` query params
-→ 201 Message
+POST /chats/{jid}/media?filename=…[&caption=…][&reply_id=…&reply_sender=…][&mention=…]
+  Content-Type: image/jpeg       // decides the message kind
+  body: raw bytes (≤ 20 MiB)
+  // mention repeats, one JID each: the people the caption mentions
+→ 201 Message | 400 empty body | 413 too_large
 ```
+
+Query values are form-encoded: send a literal `+` as `%2B` and `;` as `%3B`.
+
+A state-changing call keeps running when its client disconnects (up to 2 minutes, 10 for media):
+WhatsApp may already have acted on it, so the outcome still has to be stored.
 
 ### Contacts / groups
 
@@ -133,7 +157,7 @@ GET /contacts/{jid}/profile
         "business_name":"…","avatar":{"id":"…","url":"…"}?}
 
 GET /contacts/{jid}/identity    // reserved: PN↔LID mapping probe (unused by
-→ 200 {"pn":"…","lid":"…"}       // the app today; treat as diagnostic)
+→ 200 {"jid":"…","lid":"…"?}     // the app today; treat as diagnostic)
 ```
 
 ### Search
@@ -179,7 +203,8 @@ Envelope:
 {"type":"message.received","seq":17,"data":{ … }}
 ```
 
-- `seq` is per-connection, monotonically increasing. On reconnect, the client refetches state
+- `seq` is per-connection, increasing by one per event, dropped events included: a jump means this
+  client missed something. On reconnect, the client refetches state
   (`/chats`, open chat page 1) — events are hints; SQLite via REST is the source of truth.
 - Server sends `{"type":"ping"}` every 25 s; client must reply `{"type":"pong"}` (or any frame)
   within the 60 s read timeout or the connection is closed.
@@ -188,13 +213,13 @@ Envelope:
 
 | `type` | `data` | When |
 |---|---|---|
-| `connection.changed` | `{state, reason?}` | connect/disconnect/logged-out transitions |
+| `connection.changed` | `{state, reason?, notice?}` | connect/disconnect/logged-out transitions; `notice` is a sentence for the user when WhatsApp refuses this account or version (temporary ban, outdated client), also in `GET /session` |
 | `session.qr` | `{code, expires_ts}` | new QR available during linking |
 | `sync.progress` | `{stage: chats\|messages\|done, progress: 0–100}` | history sync |
 | `message.received` | `{message: Message}` | new message (in or out), post-persist |
 | `message.updated` | `{message: Message}` | edit, revoke, receipt status change |
-| `chat.updated` | `{chat: Chat}` | chat row changed (preview, counters, name) |
-| `chat.removed` | `{jid}` | chat row dropped (LID thread folded into its phone twin) — purge stale copies |
+| `chat.updated` | `{chat: Chat}` | chat row changed (preview, counters, name, flags) |
+| `chat.removed` | `{jid, merged_into?}` | chat row dropped — purge stale copies; `merged_into` names the phone twin a LID thread was folded into |
 | `contacts.updated` | `{changed}` | contact name data actually changed (insert/rename, not a no-op re-upsert) — clients refresh their name maps |
 | `inbox.changed` | `{reason}` | work-inbox membership moved (done/snooze/star/chat work flag, or `snooze_expired` when a snooze deadline passes); refetch `/inbox` if visible |
 | `reaction.received` | `{message_rowid, chat_jid, reactor_jid, emoji}` | reaction added/removed (a `message.updated` with the full row follows) |

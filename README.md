@@ -151,6 +151,8 @@ detail: [docs/roadmap.md](docs/roadmap.md) · audit:
 - **Work inbox (⌘4)** — conversation digests, per-message and per-chat
   Done / Snooze (absolute wake time), realtime `inbox.changed` updates,
   starred work contacts, work groups, Focus Mode (⌘⇧F)
+- **Mute & pin** — per chat, synced with the phone; mute for 8 hours,
+  1 week or always
 - **Media** — on-demand downloads, downsampled previews, bounded LRU
   disk cache (500 MB default), retry, open-external
 - **Notifications** — native macOS notifications, click-through opens the
@@ -166,7 +168,7 @@ detail: [docs/roadmap.md](docs/roadmap.md) · audit:
   validation checklist
 - UI performance baseline on a live account (Instruments: cold start,
   chat switch, scroll) — the gate before further visual changes
-- Mute / pin / archive wiring (columns exist, no UI yet)
+- Archive wiring (column exists, no UI yet)
 - Signed & notarized release builds (currently ad-hoc)
 
 ### Later (v0.2 track)
