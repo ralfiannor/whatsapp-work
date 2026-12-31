@@ -1572,11 +1572,17 @@ final class AppState: ObservableObject {
         muteExpiryTask = nil
         let now = Date().timeIntervalSince1970
         // "Until unmuted" is a deadline in the year 9999; no need to wait for it.
-        let next = chats.compactMap { $0.muted_until.map(TimeInterval.init) }
-            .filter { $0 > now && $0 < now + 400 * 86_400 }.min()
-        guard let next else { return }
+        let farthest: TimeInterval = now + 400 * 86_400
+        var next: TimeInterval = farthest
+        for chat in chats {
+            guard let until = chat.muted_until else { continue }
+            let deadline = TimeInterval(until)
+            if deadline > now, deadline < next { next = deadline }
+        }
+        guard next < farthest else { return }
+        let delay: TimeInterval = next - now + 0.5
         muteExpiryTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(next - now + 0.5))
+            try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
             self.objectWillChange.send()
             self.scheduleMuteExpiry()
@@ -3019,7 +3025,7 @@ final class AppState: ObservableObject {
 
     /// Key of the chat JID in a notification's userInfo. It travels with the
     /// notification: one posted before a relaunch still opens its chat.
-    static let notificationChatKey = "chat_jid"
+    nonisolated static let notificationChatKey = "chat_jid"
 
     func openChat(fromNotification chat: String) async {
         sidebarTab = .chats
