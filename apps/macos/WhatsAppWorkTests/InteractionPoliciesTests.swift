@@ -960,6 +960,18 @@ final class InteractionPoliciesTests: XCTestCase {
             jumping: false, loadingOlder: false, messageCount: 60))
     }
 
+    func testNewMessagesBelowCountsOthersAfterTheLastSeenRow() {
+        let chat = "254700000001@s.whatsapp.net"
+        let seen = [message(id: 1, chat: chat, text: "a"), message(id: 2, chat: chat, text: "b")]
+        let later = seen + [message(id: 3, chat: chat, text: "c"),
+                            message(id: 4, chat: chat, text: "mine", fromMe: true),
+                            message(id: 5, chat: chat, text: "d")]
+        XCTAssertEqual(NewMessagesBelow.count(after: 2, in: later), 2, "own messages are not news")
+        XCTAssertEqual(NewMessagesBelow.count(after: 2, in: seen), 0)
+        XCTAssertEqual(NewMessagesBelow.count(after: nil, in: later), 0)
+        XCTAssertEqual(NewMessagesBelow.count(after: 99, in: later), 0, "the row was replaced or deleted")
+    }
+
     private enum TestReadError: Error {
         case failed
     }

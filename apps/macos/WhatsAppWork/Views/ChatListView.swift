@@ -62,10 +62,10 @@ struct MainView: View {
     private func hint(_ keys: String, _ text: String) -> some View {
         GridRow {
             Text(keys)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .font(.system(size: 12, weight: .semibold))
                 .gridColumnAlignment(.trailing)
             Text(text)
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: 12))
         }
         .foregroundStyle(.secondary)
         .accessibilityElement(children: .combine)
@@ -233,7 +233,7 @@ struct ChatListView: View {
         case "mentions":
             icon = "at"
             title = "No unread mentions"
-            subtitle = "You're all caught up. New @mentions appear here while unread.\nHandled mentions live in the Inbox (⌘4)."
+            subtitle = "New @mentions appear here until you read them.\nThe ones you still have to deal with stay in the Inbox (⌘4)."
         case "unread":
             icon = "envelope.open"
             title = "No unread messages"

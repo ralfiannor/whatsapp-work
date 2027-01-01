@@ -714,3 +714,13 @@ struct ResponderActionDispatcher {
         sender(action.selector)
     }
 }
+
+/// The number on the jump-to-latest button.
+enum NewMessagesBelow {
+    /// Messages from others after the row `seen`; 0 when nothing is waiting
+    /// or the row has left the transcript.
+    static func count(after seen: Int64?, in messages: [Message]) -> Int {
+        guard let seen, let index = messages.lastIndex(where: { $0.id == seen }) else { return 0 }
+        return messages[(index + 1)...].filter { !$0.from_me }.count
+    }
+}

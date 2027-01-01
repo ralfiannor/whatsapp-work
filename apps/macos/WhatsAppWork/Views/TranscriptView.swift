@@ -183,7 +183,9 @@ struct TranscriptView: View {
             Image(systemName: "textformat.size")
                 .foregroundStyle(.secondary)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("Text size and density (⌘+ and ⌘−)")
         .accessibilityLabel("Text size and density")
@@ -224,7 +226,8 @@ struct TranscriptView: View {
             } label: {
                 Image(systemName: "ellipsis.circle").foregroundStyle(.secondary)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Mute, pin, mark as work, copy identifiers")
@@ -299,8 +302,10 @@ private struct MessageList: View, Equatable {
     @EnvironmentObject private var state: AppState
     @State private var loadingOlder = false
     @State private var atBottom = true
-    /// Messages from others that arrived while the reader was further up.
-    @State private var newBelow = 0
+    /// The newest message when others began to arrive below the reader; nil
+    /// while nothing new is waiting. Cleared by the scroll position, not by
+    /// the bottom row appearing: the List re-creates that row on updates.
+    @State private var seenThrough: Int64?
     @State private var jumping = false
     @State private var flashID: Int64?
     /// Increments on every flash; the expiry task only clears the flash if
@@ -377,10 +382,7 @@ private struct MessageList: View, Equatable {
                     Color.clear
                         .frame(height: 1)
                         .id("bottom")
-                        .onAppear {
-                            atBottom = true
-                            newBelow = 0
-                        }
+                        .onAppear { atBottom = true }
                         .onDisappear { atBottom = false }
                 }
             }
@@ -388,9 +390,9 @@ private struct MessageList: View, Equatable {
             // Older-message paging trigger: the List's clip-view offset, not
             // a sentinel row's onAppear (which never fires on macOS).
             .background(
-                TopPagingMonitor(chatJID: chatJID, bridge: scrollBridge) {
-                    await automaticTopPaging(proxy)
-                }
+                TopPagingMonitor(chatJID: chatJID, bridge: scrollBridge,
+                                 onNearBottom: { if seenThrough != nil { seenThrough = nil } },
+                                 onReachTop: { await automaticTopPaging(proxy) })
             )
             .focused($listFocused)
             .simultaneousGesture(TapGesture().onEnded {
@@ -437,8 +439,8 @@ private struct MessageList: View, Equatable {
                 // Negative ids are messages just sent from here: always show.
                 if atBottom || (messages.last?.id ?? 0) < 0 {
                     proxy.scrollTo("bottom", anchor: .bottom)
-                } else if let old, let index = messages.lastIndex(where: { $0.id == old }) {
-                    newBelow += messages[(index + 1)...].filter { !$0.from_me }.count
+                } else if seenThrough == nil {
+                    seenThrough = old
                 }
             }
             .onAppear {
@@ -461,7 +463,7 @@ private struct MessageList: View, Equatable {
                 selectedRowID = nil
                 snoozeFor = nil
                 reactFor = nil
-                newBelow = 0
+                seenThrough = nil
                 // The list outlives chat switches: reading history in one
                 // chat must not leave the next one parked mid-transcript.
                 showLatestUnlessAnchored(proxy)
@@ -470,7 +472,9 @@ private struct MessageList: View, Equatable {
     }
 
     private func jumpButton(_ proxy: ScrollViewProxy) -> some View {
-        Button {
+        let newBelow = NewMessagesBelow.count(after: seenThrough, in: messages)
+        return Button {
+            seenThrough = nil
             withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo("bottom", anchor: .bottom) }
         } label: {
             HStack(spacing: 5) {
@@ -1428,6 +1432,10 @@ struct MessageBubble: View, Equatable {
     var fontSize: Double = 12.5
     var rowPadding: CGFloat = 0.5
     let labels: Labels
+    /// Between the nick and everything right of it: one character's width, so
+    /// "Ann Lee" and the first word never read as one.
+    private static let textInset: CGFloat = 8
+
     /// Action target only: never read while rendering.
     let actions: AppState
     var onJumpQuote: (String) -> Void = { _ in }
@@ -1495,7 +1503,7 @@ struct MessageBubble: View, Equatable {
         IRCLineText(message: message, fontSize: fontSize,
                     ownUserPart: labels.ownUserPart,
                     namesVersion: labels.namesVersion, names: actions)
-            .padding(.leading, 4)
+            .padding(.leading, Self.textInset)
     }
 
     private func openProfile() {
@@ -1561,7 +1569,7 @@ struct MessageBubble: View, Equatable {
         + Text(quoted).foregroundColor(.secondary)
             .font(.system(size: fontSize - 1.5, design: .monospaced)))
             .lineLimit(1)
-            .padding(.leading, 4)
+            .padding(.leading, Self.textInset)
     }
 
     @ViewBuilder
@@ -1569,7 +1577,7 @@ struct MessageBubble: View, Equatable {
         if let media = message.media, !message.revoked {
             MediaBubble(message: message, media: media, previews: actions.mediaPreviews,
                         fontSize: fontSize, actions: actions)
-                .padding(.leading, 4)
+                .padding(.leading, Self.textInset)
                 .padding(.vertical, 2)
         }
     }
@@ -1584,7 +1592,7 @@ struct MessageBubble: View, Equatable {
                     }
                 }
             }
-            .padding(.leading, 4).padding(.vertical, 2)
+            .padding(.leading, Self.textInset).padding(.vertical, 2)
         }
     }
 
@@ -1615,7 +1623,7 @@ struct MessageBubble: View, Equatable {
                         .foregroundStyle(.secondary)
                 }
             }
-            .padding(.leading, 4)
+            .padding(.leading, Self.textInset)
             .padding(.top, 1)
         }
     }
@@ -2137,7 +2145,7 @@ struct ProfileView: View {
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity)
 
-                    if let role = GroupRole.label(profile.role) {
+                    if isGroup, let role = GroupRole.label(profile.role) {
                         Label("Group \(role)", systemImage: "crown")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.orange)
@@ -2280,6 +2288,8 @@ struct ProfileView: View {
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.system(size: 12, design: .monospaced))
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
                 .textSelection(.enabled)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -244,7 +244,9 @@ struct ConversationRow: View {
             } label: {
                 icon("clock")
             }
-            .menuStyle(.borderlessButton)
+            // The borderless style paints its label black here.
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Snooze the conversation (S: 1 hour)")

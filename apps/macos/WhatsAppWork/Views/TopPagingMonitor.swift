@@ -42,6 +42,8 @@ struct TopPagingMonitor: NSViewRepresentable {
     /// a new chat re-arms the initial-layout guard.
     var chatJID: String
     var bridge: TranscriptScrollBridge
+    /// The viewport reached the end of the transcript, give or take a line.
+    var onNearBottom: @MainActor () -> Void = {}
     /// Fetches one older page; true when rows were prepended.
     var onReachTop: @MainActor () async -> Bool
 
@@ -57,6 +59,7 @@ struct TopPagingMonitor: NSViewRepresentable {
 
     private func update(_ view: ProbeView) {
         view.onReachTop = onReachTop
+        view.onNearBottom = onNearBottom
         bridge.probe = view
         if view.chatJID != chatJID {
             view.chatJID = chatJID
@@ -69,6 +72,7 @@ struct TopPagingMonitor: NSViewRepresentable {
 
     final class ProbeView: NSView {
         var onReachTop: @MainActor () async -> Bool = { false }
+        var onNearBottom: @MainActor () -> Void = {}
         var chatJID = ""
 
         private weak var observedClip: NSClipView?
@@ -164,6 +168,7 @@ struct TopPagingMonitor: NSViewRepresentable {
                 applyHold()
                 return
             }
+            if documentHeight - clip.bounds.maxY < 60 { onNearBottom() }
             let atTop = clip.bounds.minY <= TopPagingThreshold.atTopBound(visibleHeight: clip.bounds.height)
             guard atTop else {
                 hasSeenScrolledAway = true

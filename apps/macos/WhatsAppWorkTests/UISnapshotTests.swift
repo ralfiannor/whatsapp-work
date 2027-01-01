@@ -33,7 +33,9 @@ final class UISnapshotTests: XCTestCase {
 
     /// Main-thread cost of the transcript, for comparing two revisions on the
     /// same kind of machine: opening a full window of rows, and applying one
-    /// more message to it. Printed, not asserted — CI machines vary too much.
+    /// more message to it. Printed, not asserted — CI machines vary up to
+    /// twofold, so "machine" times fixed text layout on the same one: compare
+    /// two runs by their ratio to it.
     func testMeasureTranscript() async throws {
         guard ProcessInfo.processInfo.environment["WW_UI_SNAPSHOTS"]?.isEmpty == false else {
             throw XCTSkip("Set WW_UI_SNAPSHOTS to measure the transcript")
@@ -55,9 +57,19 @@ final class UISnapshotTests: XCTestCase {
             }
             return (CFAbsoluteTimeGetCurrent() - start) * 1_000
         }
+        let sample = NSAttributedString(
+            string: String(repeating: "words that wrap over the line ", count: 40),
+            attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)])
+        var machine: [Double] = []
         var open: [Double] = []
         var append: [Double] = []
         for round in 0..<12 {
+            machine.append(cost {
+                for width in 200..<300 {
+                    _ = sample.boundingRect(with: NSSize(width: width, height: 10_000),
+                                            options: [.usesLineFragmentOrigin])
+                }
+            })
             _ = cost { state.messagesByChat[Fixture.group] = [] }
             open.append(cost { state.messagesByChat[Fixture.group] = Array(rows.prefix(200)) })
             for extra in 0..<5 {
@@ -67,7 +79,8 @@ final class UISnapshotTests: XCTestCase {
         }
         window.close()
         func median(_ values: [Double]) -> String { String(format: "%.1f ms", values.sorted()[values.count / 2]) }
-        print("WW-MEASURE open 200 rows: \(median(open)) · append 1 row: \(median(append))")
+        print("WW-MEASURE open 200 rows: \(median(open)) · append 1 row: \(median(append)) · "
+              + "machine: \(median(machine))")
     }
 
     // MARK: scenes

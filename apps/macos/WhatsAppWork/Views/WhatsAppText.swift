@@ -440,7 +440,7 @@ struct IRCLineText: View {
         // its own actionable line in the row.
         var suffix = ""
         if message.revoked {
-            suffix += "  «deleted»"
+            suffix += (out.characters.isEmpty ? "" : "  ") + "«deleted»"
         } else if (message.edited_ts ?? 0) > 0 {
             suffix += "  (edited)"
         }

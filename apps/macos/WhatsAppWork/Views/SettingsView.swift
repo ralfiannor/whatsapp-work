@@ -20,8 +20,12 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Messages") {
-                Stepper(value: $textSize, in: TranscriptTextSize.range, step: 1) {
-                    LabeledContent("Text size", value: textSize.formatted() + " pt")
+                LabeledContent("Text size") {
+                    HStack(spacing: 6) {
+                        Text(textSize.formatted() + " pt").monospacedDigit()
+                        Stepper("Text size", value: $textSize, in: TranscriptTextSize.range, step: 1)
+                            .labelsHidden()
+                    }
                 }
                 Text("14:05  Ann Lee  This is how messages look.")
                     .font(.system(size: textSize, design: .monospaced))
@@ -172,7 +176,7 @@ struct ShortcutsView: View {
             ForEach(entries, id: \.action) { entry in
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text(entry.keys)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 12, weight: .semibold))
                         .frame(width: 92, alignment: .leading)
                     Text(entry.action)
                         .font(.system(size: 12))

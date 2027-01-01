@@ -10,7 +10,7 @@ struct NotesChatListRow: View {
 
     var body: some View {
         let latest = notes.notes.first
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
                 Image(systemName: "note.text")
                     .font(.system(size: 11))
@@ -36,7 +36,7 @@ struct NotesChatListRow: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, 1)
+        .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Notes, \(notes.notes.count) local notes")
     }
