@@ -51,7 +51,18 @@ jobs:
       # and runs its unit tests; the test host never boots the core.
       - name: Build and test app
         working-directory: apps/macos
+        env:
+          # UISnapshotTests renders the screens with fictional data here.
+          TEST_RUNNER_WW_UI_SNAPSHOTS: ${{ runner.temp }}/ui-snapshots
         run: |
           xcodebuild -version
           xcodebuild test -scheme WhatsAppWork -configuration Debug \
             -derivedDataPath build/DerivedData
+      - name: Upload UI snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-snapshots
+          path: ${{ runner.temp }}/ui-snapshots
+          if-no-files-found: ignore
+          retention-days: 14
