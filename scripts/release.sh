@@ -14,12 +14,18 @@ BUILD="$(sed -n 's/^ *CURRENT_PROJECT_VERSION: *"\(.*\)"$/\1/p' "$MAC/project.ym
   echo "release: MARKETING_VERSION / CURRENT_PROJECT_VERSION not found in project.yml" >&2; exit 1; }
 
 "$ROOT/scripts/build-core.sh"
-if command -v xcodegen >/dev/null; then (cd "$MAC" && xcodegen generate); fi
-# project.yml is the source of truth even if the generated project is stale.
-(cd "$MAC" && xcodebuild -quiet -scheme WhatsAppWork -configuration Release \
-  -derivedDataPath build/DerivedData-release \
-  MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" build)
-APP="$MAC/build/DerivedData-release/Build/Products/Release/WhatsApp Work.app"
+if xcodebuild -version >/dev/null 2>&1; then
+  if command -v xcodegen >/dev/null; then (cd "$MAC" && xcodegen generate); fi
+  # project.yml is the source of truth even if the generated project is stale.
+  (cd "$MAC" && xcodebuild -quiet -scheme WhatsAppWork -configuration Release \
+    -derivedDataPath build/DerivedData-release \
+    MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" build)
+  APP="$MAC/build/DerivedData-release/Build/Products/Release/WhatsApp Work.app"
+else
+  echo "release: xcodebuild is not available, building with the Command Line Tools"
+  APP="$MAC/build/clt-release/WhatsApp Work.app"
+  "$ROOT/scripts/build-app-clt.sh" "$APP"
+fi
 PLIST="$APP/Contents/Info.plist"
 
 # The app must carry this version and the public half of YOUR release key,
