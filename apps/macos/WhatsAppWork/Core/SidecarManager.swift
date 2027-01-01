@@ -90,6 +90,7 @@ enum CoreError: LocalizedError {
     case crashed(exitCode: Int32)
     case notRunning
     case stoppedOutsideApp
+    case databaseUnusable
 
     var errorDescription: String? {
         switch self {
@@ -98,6 +99,8 @@ enum CoreError: LocalizedError {
         case .lockHeld: return "another core instance holds the lock"
         case .crashed(let code): return "core exited with code \(code)"
         case .notRunning: return "the WhatsApp core is not running"
+        case .databaseUnusable:
+            return "its database could not be opened. Check for free disk space; core.log in the data folder has the details"
         case .stoppedOutsideApp: return "it was ended outside the app — another copy of WhatsApp Work may have taken over"
         }
     }
@@ -519,6 +522,15 @@ final class SidecarManager: ObservableObject {
             }
             // The holder shares our exact data dir — safe to reclaim.
             recoverFromOrphan()
+            return
+        }
+        if code == 3, restartAttempts >= 3 {
+            // Storage failure (main.go): a full disk or a damaged database
+            // does not heal by retrying for ever behind "Restarting…".
+            desiredRunning = false
+            lifecycleGeneration &+= 1
+            pendingRestartOwner = nil
+            setPhase(.failed(CoreError.databaseUnusable.localizedDescription))
             return
         }
         scheduleRestart(processID: processID, generation: generation)

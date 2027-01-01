@@ -82,6 +82,12 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 - Error messages no longer start with an internal code.
 - Messages without text had an empty line above their picture or file, and
   the receipt marks of a full line wrapped onto a line of their own.
+- A core that cannot open its database (full disk, damaged file) says so
+  after four tries. It used to show "Restarting" for ever.
+- Updates: the downloaded app is checked once more right before it replaces
+  the installed one, an update that needs a newer macOS is refused, and one
+  that could not be installed is offered as a download instead of being
+  announced as ready again and again.
 
 ### Planned
 

@@ -179,6 +179,7 @@ Spawn (Swift) → Handshake → Serve → Shutdown:
 3. **Single instance.** Core takes `flock` on `<data-dir>/core.lock`; second instance exits with
    code 2. Swift treats exit 2 as "stale core running": offer kill or surface error.
 4. **Crash recovery (Swift).** `terminationHandler` → restart backoff 1s, 2s, 4s, 8s, …, cap 60s;
+   after the fourth exit in a row with code 3 (storage) the app stops and says why;
    reset after 5 min stable or by a restart the user asked for (READY alone does not reset it). UI shows "core restarting" state, keeps last-known data, refetches
    `/chats` after reconnect.
 5. **Shutdown.** App quit ⇒ Swift sends SIGTERM, waits ≤2 s, SIGKILL. Core on SIGTERM: close WS,

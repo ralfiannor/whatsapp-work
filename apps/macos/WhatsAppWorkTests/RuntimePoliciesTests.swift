@@ -765,6 +765,38 @@ final class RuntimePoliciesTests: XCTestCase {
         sidecar.stopBlocking()
     }
 
+    /// Exit code 3: a full disk or a damaged database.
+    func testSidecarThatCannotOpenItsDatabaseSaysSoInsteadOfRestartingForEver() async {
+        let lifecycle = SidecarLifecycleProbe()
+        let sidecar = makeLifecycleTestSidecar(lifecycle, assertions: SleepAssertionProbe())
+        let firstProcess = expectation(description: "first process spawned")
+        lifecycle.expectProcess(1, firstProcess)
+        sidecar.start()
+        await fulfillment(of: [firstProcess], timeout: 2)
+
+        for (attempt, delay) in [1.0, 2.0, 4.0].enumerated() {
+            let armed = expectation(description: "restart \(attempt + 1) armed")
+            lifecycle.expectSchedule(after: delay, count: 1, armed)
+            lifecycle.process(at: attempt).emitTermination(code: 3)
+            await fulfillment(of: [armed], timeout: 2)
+            let next = expectation(description: "process \(attempt + 2) spawned")
+            lifecycle.expectProcess(attempt + 2, next)
+            XCTAssertTrue(lifecycle.fireIfScheduled(after: delay, occurrence: 0))
+            await fulfillment(of: [next], timeout: 2)
+        }
+        lifecycle.process(at: 3).emitTermination(code: 3)
+        lifecycle.syncManagerQueue()
+        await flushSidecarPublishedState()
+        XCTAssertEqual(sidecar.phase, .failed(CoreError.databaseUnusable.localizedDescription))
+        XCTAssertEqual(lifecycle.processCount, 4)
+
+        let restarted = expectation(description: "Restart tries again")
+        lifecycle.expectProcess(5, restarted)
+        sidecar.restartNow()
+        await fulfillment(of: [restarted], timeout: 2)
+        sidecar.stopBlocking()
+    }
+
     func testSidecarCleanExitNobodyAskedForSurfacesFailureWithoutRespawn() async {
         let assertions = SleepAssertionProbe()
         let lifecycle = SidecarLifecycleProbe()
