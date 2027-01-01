@@ -1499,6 +1499,8 @@ final class AppState: ObservableObject {
         sessionMissing = s.state == "logged_out" || s.state == "linking"
         let includeChats = includeChats || (wasMissing && !sessionMissing) // held back until now
         if connectionNotice != s.notice { connectionNotice = s.notice }
+        // Its "done" was missed, or the core restarted in the middle of it.
+        if syncProgress != nil, s.sync == nil || s.sync?.stage == "done" { syncProgress = nil }
         if s.state == "logged_out" {
             sidecar.handleSleepSignal(.logout)
         } else if s.qr != nil {
@@ -1694,7 +1696,7 @@ final class AppState: ObservableObject {
         eventBatcher?.flush()
         let requestedAt = chatEventClock
         if let response = try? await api.chats(limit: 199, cursor: cursor, filter: "all") {
-            guard isCurrentRefreshClient(captured) else { return }
+            guard isCurrentRefreshClient(captured), !sessionMissing else { return }
             applyChatsResponse(response, requestFilter: "all", requestedAt: requestedAt, page: true)
         }
     }
@@ -1984,6 +1986,13 @@ final class AppState: ObservableObject {
         if (messagesByChat[chat] ?? []).isEmpty {
             await loadSelectedChat(chat)
         }
+        await commitReadIfOpen(chat, source: source)
+    }
+
+    /// After a load: the chat may have been left before its messages came,
+    /// and then nothing of it was seen.
+    func commitReadIfOpen(_ chat: String, source: ChatOpenSource) async {
+        guard selectedChat == chat || selectedChat == foldedInto[chat] else { return }
         await commitRead(chat, source: source)
     }
 
@@ -2055,6 +2064,9 @@ final class AppState: ObservableObject {
         if !failedPages.contains(request.chatJID),
            let source = readsAwaitingPage.removeValue(forKey: request.chatJID) {
             loadingFirstPages.remove(request.chatJID)
+            // The load is over. Kept claimed while the receipt is on its way,
+            // it would swallow a jump to a message in this chat.
+            previewLoadCoordinator.finish(request)
             await commitRead(request.chatJID, source: source)
         }
     }
@@ -2121,7 +2133,7 @@ final class AppState: ObservableObject {
     func open(_ chat: String, anchorMessageID: String? = nil,
               source: ChatOpenSource) async {
         await previewChat(chat, anchorMessageID: anchorMessageID)
-        await commitRead(chat, source: source)
+        await commitReadIfOpen(chat, source: source)
     }
 
     /// From a click (`toWrite`) the keyboard goes to the composer: left in

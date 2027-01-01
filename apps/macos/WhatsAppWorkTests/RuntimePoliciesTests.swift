@@ -4822,6 +4822,62 @@ final class RuntimeStateRegressionTests: XCTestCase {
         XCTAssertEqual(endpoints.markReadChats, [chat])
     }
 
+    func testChatLeftBeforeItLoadedIsNotRead() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.blockMessageLoads = true
+        let chat = "254700000001@s.whatsapp.net", other = "254700000002@s.whatsapp.net"
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        state.chats = [runtimeChat(chat, unread: 3), runtimeChat(other, unread: 1)]
+        let first = Task { await state.open(chat, source: .mouse) }
+        await settle { endpoints.messageChats == [chat] }
+        let second = Task { await state.open(other, source: .mouse) }
+        await settle { endpoints.messageChats == [chat, other] }
+        endpoints.completeMessage(0, with: [runtimeMessage(id: 1, chat: chat, text: "hello")])
+        await first.value
+        XCTAssertEqual(endpoints.markReadChats, [])
+        endpoints.completeMessage(1, with: [runtimeMessage(id: 2, chat: other, text: "hello")])
+        await second.value
+        XCTAssertEqual(endpoints.markReadChats, [other])
+    }
+
+    func testJumpWhileTheReceiptIsOnItsWay() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.blockMessageLoads = true
+        let chat = "254700000001@s.whatsapp.net"
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        state.chats = [runtimeChat(chat, unread: 3)]
+        state.selectedChat = chat
+        var jumped = false
+        endpoints.beforeMarkReadReturns = {
+            endpoints.beforeMarkReadReturns = nil
+            endpoints.blockMessageLoads = false
+            let before = state.anchorRequest
+            await state.previewChat(chat, anchorMessageID: "m1")
+            jumped = state.anchorRequest != before
+        }
+        let selection = Task { await state.loadSelectedChat(chat) }
+        await settle { endpoints.messageChats.count == 1 }
+        await state.openChatRow(chat, source: .mouse)
+        endpoints.completeMessage(0, with: [runtimeMessage(id: 1, chat: chat, text: "hello")])
+        await selection.value
+        XCTAssertEqual(endpoints.markReadChats.first, chat)
+        XCTAssertTrue(jumped)
+    }
+
+    func testSyncThatEndedUnnoticedIsOver() async {
+        let endpoints = RuntimeEndpointProbe()
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        for ended in [nil, SessionInfo.SyncInfo(stage: "done", progress: 100)] {
+            state.syncProgress = 40
+            endpoints.session = SessionInfo(state: "connected", sync: .init(stage: "recent", progress: 50))
+            _ = await state.refreshSession(includeChats: false)
+            XCTAssertNotNil(state.syncProgress)
+            endpoints.session = SessionInfo(state: "connected", sync: ended)
+            _ = await state.refreshSession(includeChats: false)
+            XCTAssertNil(state.syncProgress)
+        }
+    }
+
     func testFilesAlreadySentAreNotKeptOverAQuit() async {
         let endpoints = RuntimeEndpointProbe()
         let gate = AttachmentLoadGate()
@@ -5344,6 +5400,7 @@ private final class RuntimeEndpointProbe {
     var blockTextSend = false
     var blockMessageLoads = false
     var failMarkRead = false
+    var beforeMarkReadReturns: (@MainActor () async -> Void)?
 
     private(set) var calls: [String] = []
     private(set) var chatFilters: [String] = []
@@ -5419,6 +5476,7 @@ private final class RuntimeEndpointProbe {
         calls.append("markRead:\(chat)")
         markReadChats.append(chat)
         markReadReceipts.append(sendReceipt)
+        await beforeMarkReadReturns?()
         if failMarkRead { throw RuntimeEndpointFailure.failed }
     }
 

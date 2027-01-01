@@ -204,7 +204,7 @@ struct ChatListView: View {
             Task {
                 await state.loadSelectedChat(jid)
                 if !browsing {
-                    await state.commitRead(jid, source: .selectionChange)
+                    await state.commitReadIfOpen(jid, source: .selectionChange)
                 }
             }
         }
