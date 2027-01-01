@@ -8,6 +8,20 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 
 ## [Unreleased]
 
+### Planned
+
+- Appearance themes.
+- A manual VoiceOver pass and the pending validation checklist.
+- UI performance baseline on a live account (Instruments: cold start,
+  chat switch, scroll) — the gate before further visual changes.
+- Archive wiring (column exists, no UI yet).
+- Signed & notarized builds (until then, releases are ad-hoc signed;
+  see each release's install notes).
+- Per-chat notification rules, media cache management UI, inbox-zero
+  refinements, audio waveform thumbnails.
+
+## [0.4.1] - 2027-01-01
+
 ### Added
 
 - Undo for Done and Snooze, in the message that confirms them. The inbox
@@ -129,18 +143,6 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
   on this Mac.
 - Only web pages, mail addresses and WhatsApp chats are links in a message.
   Addresses that mount a server or run a shortcut are plain text.
-
-### Planned
-
-- Appearance themes.
-- A manual VoiceOver pass and the pending validation checklist.
-- UI performance baseline on a live account (Instruments: cold start,
-  chat switch, scroll) — the gate before further visual changes.
-- Archive wiring (column exists, no UI yet).
-- Signed & notarized builds (until then, releases are ad-hoc signed;
-  see each release's install notes).
-- Per-chat notification rules, media cache management UI, inbox-zero
-  refinements, audio waveform thumbnails.
 
 ## [0.4.0] - 2027-01-01
 
@@ -436,7 +438,8 @@ drift, SQL/performance, lifecycle state machines, adversarial input —
 - Unread counters: revoke decrements are idempotent across history
   replays; out-of-order read receipts cannot hide newer unread traffic.
 
-[Unreleased]: https://github.com/ralfiannor/whatsapp-work/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ralfiannor/whatsapp-work/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/ralfiannor/whatsapp-work/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ralfiannor/whatsapp-work/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/ralfiannor/whatsapp-work/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ralfiannor/whatsapp-work/compare/v0.3.0...v0.3.1
