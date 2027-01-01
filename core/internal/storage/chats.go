@@ -40,18 +40,13 @@ func (s *Store) EnsureChat(ctx context.Context, c core.Chat) error {
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT (jid) DO UPDATE SET
 			display_name = CASE
-				-- A name is only adopted when it is non-empty, NOT an
-				-- identifier form, and actually different from the current
-				-- value (prevents rename churn on every history re-sync).
-				WHEN excluded.display_name = ''            THEN chats.display_name
-				WHEN excluded.display_name LIKE '%@%'     THEN chats.display_name
-				WHEN excluded.display_name LIKE '+%'      THEN chats.display_name
-				WHEN excluded.display_name LIKE 'Group %' THEN chats.display_name
-				WHEN excluded.display_name = chats.display_name THEN chats.display_name
+				-- A fallback (empty or identifier-derived) never replaces
+				-- the stored name.
+				WHEN ? THEN chats.display_name
 				ELSE excluded.display_name
 			END,
 			updated_at = excluded.updated_at`,
-		c.JID, kind, c.DisplayName, c.UpdatedAt)
+		c.JID, kind, c.DisplayName, c.UpdatedAt, core.IsFallbackName(c.DisplayName, c.JID, core.ChatKind(kind)))
 	if err != nil {
 		return fmt.Errorf("storage: ensure chat %s: %w", c.JID, err)
 	}
@@ -62,10 +57,10 @@ func scanChat(row interface{ Scan(...any) error }) (*core.Chat, error) {
 	var c core.Chat
 	var kind string
 	var lastTS sql.NullInt64
-	var pin, mute, arch, work, star int
+	var pin, arch, work, star int
 	err := row.Scan(&c.JID, &kind, &c.DisplayName, &lastTS, &c.LastMessageID, &c.LastPreview,
 		&c.LastReadTS, &c.UnreadCount, &c.MentionedUnread,
-		&pin, &mute, &arch, &work, &star, &c.UpdatedAt)
+		&pin, &c.MutedUntil, &arch, &work, &star, &c.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -74,13 +69,14 @@ func scanChat(row interface{ Scan(...any) error }) (*core.Chat, error) {
 		c.DisplayName = core.FallbackChatName(c.JID, c.Kind)
 	}
 	c.LastMessageTS = lastTS.Int64
-	c.IsPinned, c.IsMuted, c.IsArchived, c.IsWork, c.IsStarred = pin != 0, mute != 0, arch != 0, work != 0, star != 0
+	c.IsPinned, c.IsArchived, c.IsWork, c.IsStarred = pin != 0, arch != 0, work != 0, star != 0
+	c.IsMuted = c.MutedUntil > now()
 	return &c, nil
 }
 
 const chatCols = `jid, kind, display_name, last_message_ts, last_message_id, last_preview,
 	last_read_ts, unread_count, mentioned_unread,
-	is_pinned, is_muted, is_archived, is_work, is_starred, updated_at`
+	is_pinned, muted_until, is_archived, is_work, is_starred, updated_at`
 
 // GetChat returns one chat or ErrNotFound.
 func (s *Store) GetChat(ctx context.Context, jid string) (*core.Chat, error) {
@@ -212,6 +208,12 @@ func (s *Store) MergeLIDChats(ctx context.Context, lidToPN map[string]string) (m
 		// The same logical message can exist under both keys (stored before
 		// the mapping was learned): drop the LID twin first so the move
 		// below cannot fire UNIQUE(chat_jid, sender_jid, message_id).
+		if _, err := foldTwinsTx(ctx, tx, chatTwins, lid, pn); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("storage: merge lid chat %s: carry twin state: %w", lid, err)
+			}
+			continue
+		}
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM messages WHERE chat_jid = ? AND EXISTS (
 				SELECT 1 FROM messages p
@@ -244,9 +246,10 @@ func (s *Store) MergeLIDChats(ctx context.Context, lidToPN map[string]string) (m
 			continue
 		}
 		// Carry the read position, the newer last-message projection, and
-		// the work flags from the LID row before it goes away — losing the
+		// the flags from the LID row before it goes away — losing the
 		// snooze/star/work flags would resurrect a folded conversation in
-		// the inbox or drop its star.
+		// the inbox or drop its star, losing mute/pin would make a muted
+		// chat notify again.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE chats AS dst SET
 				last_read_ts    = MAX(dst.last_read_ts, src.last_read_ts),
@@ -262,9 +265,11 @@ func (s *Store) MergeLIDChats(ctx context.Context, lidToPN map[string]string) (m
 				snoozed_until   = MAX(COALESCE(dst.snoozed_until, 0), COALESCE(src.snoozed_until, 0)),
 				is_starred      = MAX(COALESCE(dst.is_starred, 0), COALESCE(src.is_starred, 0)),
 				is_work         = MAX(COALESCE(dst.is_work, 0), COALESCE(src.is_work, 0)),
+				is_pinned       = MAX(dst.is_pinned, src.is_pinned),
+				muted_until     = MAX(dst.muted_until, src.muted_until),
 				updated_at = ?
 			FROM (SELECT last_read_ts, last_message_ts, last_message_id, last_preview,
-			             snoozed_until, is_starred, is_work
+			             snoozed_until, is_starred, is_work, is_pinned, muted_until
 			      FROM chats WHERE jid = ?) AS src
 			WHERE dst.jid = ?`, now(), lid, pn); err != nil {
 			if firstErr == nil {
@@ -317,18 +322,22 @@ func lidDirectChatsTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
 	return out, rows.Err()
 }
 
-// MarkChatRead zeroes unread counters and advances the read position.
-// Counters are zeroed only when the receipt advances to the current read
-// position: read_self receipts can arrive out of order after a reconnect,
-// and an older-position receipt must not hide newer unread traffic.
+// MarkChatRead advances the read position and recounts what is still unread
+// beyond it: a receipt can cover only part of the unread messages, and a new
+// one can land while our own receipt is on the wire. A receipt older than the
+// current position (out of order after a reconnect) changes nothing.
 func (s *Store) MarkChatRead(ctx context.Context, jid string, upToTS int64) error {
 	if _, err := s.w.ExecContext(ctx, `
 		UPDATE chats SET
-			unread_count = CASE WHEN ? >= COALESCE(last_read_ts, 0) THEN 0 ELSE unread_count END,
-			mentioned_unread = CASE WHEN ? >= COALESCE(last_read_ts, 0) THEN 0 ELSE mentioned_unread END,
-			last_read_ts = MAX(last_read_ts, ?),
-			updated_at = ?
-		WHERE jid = ?`, upToTS, upToTS, upToTS, now(), jid); err != nil {
+			unread_count = CASE WHEN ?1 >= last_read_ts THEN (SELECT COUNT(*) FROM messages m
+				WHERE m.chat_jid = chats.jid AND m.timestamp > ?1 AND m.from_me = 0 AND m.revoked = 0)
+				ELSE unread_count END,
+			mentioned_unread = CASE WHEN ?1 >= last_read_ts THEN (SELECT COUNT(*) FROM messages m
+				WHERE m.chat_jid = chats.jid AND m.timestamp > ?1 AND m.from_me = 0 AND m.revoked = 0 AND m.has_mention = 1)
+				ELSE mentioned_unread END,
+			last_read_ts = MAX(last_read_ts, ?1),
+			updated_at = ?2
+		WHERE jid = ?3`, upToTS, now(), jid); err != nil {
 		return fmt.Errorf("storage: mark read: %w", err)
 	}
 	return nil
@@ -390,6 +399,18 @@ func (s *Store) SetOwnJID(ctx context.Context, jid string) error {
 		return fmt.Errorf("storage: set own jid: %w", err)
 	}
 	return nil
+}
+
+// LastAccount returns the most recently paired account ("" = none): the one
+// the stored chats belong to.
+func (s *Store) LastAccount(ctx context.Context) (string, error) {
+	var jid string
+	err := s.r.QueryRowContext(ctx,
+		`SELECT jid FROM accounts ORDER BY last_connected_at DESC, rowid DESC LIMIT 1`).Scan(&jid)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("storage: last account: %w", err)
+	}
+	return jid, nil
 }
 
 // RefreshDirectChatNames backfills direct-chat display names from the
@@ -473,18 +494,20 @@ func (s *Store) MaxTimestampOf(ctx context.Context, chatJID string, messageIDs [
 	return ts, nil
 }
 
-// RenameChat sets a chat's display name unconditionally (name resolution).
-func (s *Store) RenameChat(ctx context.Context, jid, name string) error {
+// RenameChat sets a chat's display name (name resolution) and reports whether
+// that changed it.
+func (s *Store) RenameChat(ctx context.Context, jid, name string) (changed bool, err error) {
 	if name == "" {
-		return nil
+		return false, nil
 	}
-	_, err := s.w.ExecContext(ctx,
-		`UPDATE chats SET display_name = ?, updated_at = ? WHERE jid = ?`,
-		name, now(), jid)
+	res, err := s.w.ExecContext(ctx,
+		`UPDATE chats SET display_name = ?, updated_at = ? WHERE jid = ? AND display_name != ?`,
+		name, now(), jid, name)
 	if err != nil {
-		return fmt.Errorf("storage: rename chat: %w", err)
+		return false, fmt.Errorf("storage: rename chat: %w", err)
 	}
-	return nil
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // SearchChatsByName matches chat display names by escaped substring over the

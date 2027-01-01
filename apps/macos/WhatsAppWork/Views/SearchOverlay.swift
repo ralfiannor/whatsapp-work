@@ -171,7 +171,7 @@ struct SearchOverlay: View {
                 open(row)
             }
         case .contact(let c):
-            plainRow(text: c.full_name ?? c.push_name ?? c.jid,
+            plainRow(text: contactName(c),
                      subtitle: nil, icon: "person") {
                 open(row)
             }
@@ -257,7 +257,15 @@ struct SearchOverlay: View {
         failed = res == nil
     }
 
+    /// The core sends "" for a missing name, not null.
+    private func contactName(_ c: Contact) -> String {
+        let names = [c.full_name, c.push_name, c.business_name].compactMap { $0 }
+        return names.first { !$0.isEmpty } ?? AppState.prettyJID(c.jid)
+    }
+
     private func chatName(_ jid: String) -> String {
-        state.chats.first(where: { $0.jid == jid })?.display_name ?? jid
+        let name = (state.chats.first(where: { $0.jid == jid }) ?? state.serverChats[jid])?.display_name ?? ""
+        if !name.isEmpty { return name }
+        return jid.hasSuffix("@g.us") ? "Group" : state.nameFor(jid)
     }
 }

@@ -61,6 +61,10 @@ type Chat struct {
 	MentionedUnread int      `json:"mentioned_unread"`
 	IsPinned        bool     `json:"is_pinned"`
 	IsMuted         bool     `json:"is_muted"`
+	// MutedUntil is the mute deadline in unix seconds (0 = not muted,
+	// MutedForever = until unmuted). IsMuted is derived from it at read
+	// time; clients re-check the deadline so a timed mute ends on its own.
+	MutedUntil      int64    `json:"muted_until,omitempty"`
 	IsArchived      bool     `json:"is_archived"`
 	IsWork          bool     `json:"is_work"`
 	IsStarred       bool     `json:"is_starred"`
@@ -68,6 +72,18 @@ type Chat struct {
 	// map at read time (not persisted on the row).
 	LID             string   `json:"lid,omitempty"`
 	UpdatedAt       int64    `json:"-"`
+}
+
+// MutedForever is the mute deadline of a chat muted without an end: a real
+// (far-future) timestamp, so "muted" stays a plain deadline > now everywhere.
+const MutedForever int64 = 253402300799 // 9999-12-31T23:59:59Z
+
+// ChatSettings carries per-chat preferences synced with the phone. A nil
+// field was not part of the update and keeps its stored value.
+type ChatSettings struct {
+	JID        string
+	Pinned     *bool
+	MutedUntil *int64 // unix seconds; 0 = not muted
 }
 
 // MaxMediaBytes caps a single media item's download. The proto's
@@ -188,6 +204,7 @@ type SyncInfo struct {
 // SessionInfo is the GET /session payload.
 type SessionInfo struct {
 	State   ConnState `json:"state"`
+	Notice  string    `json:"notice,omitempty"`
 	Account string    `json:"account,omitempty"`
 	QR      *QRInfo   `json:"qr,omitempty"`
 	Sync    *SyncInfo `json:"sync,omitempty"`

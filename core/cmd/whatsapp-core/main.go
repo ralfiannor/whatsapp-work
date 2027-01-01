@@ -52,10 +52,16 @@ func main() {
 	var dataDir string
 	var mediaCacheMB int
 	var showVersion bool
-	flag.StringVar(&dataDir, "data-dir", defaultDir, "data directory (databases, media cache)")
-	flag.IntVar(&mediaCacheMB, "media-cache-mb", 500, "media cache cap in megabytes (LRU-evicted)")
-	flag.BoolVar(&showVersion, "version", false, "print version and exit")
-	flag.Parse()
+	// Own flag set: the default one exits with 2, which means "lock held".
+	fs := flag.NewFlagSet("whatsapp-core", flag.ContinueOnError)
+	fs.StringVar(&dataDir, "data-dir", defaultDir, "data directory (databases, media cache)")
+	fs.IntVar(&mediaCacheMB, "media-cache-mb", 500, "media cache cap in megabytes (LRU-evicted)")
+	fs.BoolVar(&showVersion, "version", false, "print version and exit")
+	if err := fs.Parse(os.Args[1:]); errors.Is(err, flag.ErrHelp) {
+		return
+	} else if err != nil {
+		os.Exit(4)
+	}
 	if showVersion {
 		fmt.Println(version)
 		return
@@ -108,7 +114,7 @@ func run(dataDir string, mediaCacheMB int, logger *slog.Logger) error {
 
 	wa, err := whatsapp.New(ctx, dataDir, logger)
 	if err != nil {
-		return fmt.Errorf("whatsapp adapter: %w", err)
+		return fmt.Errorf("%w: whatsapp adapter: %v", errStorage, err)
 	}
 
 	disp := events.NewDispatcher()
@@ -157,9 +163,11 @@ func run(dataDir string, mediaCacheMB int, logger *slog.Logger) error {
 	// With a stored session, connect immediately; otherwise wait for
 	// POST /session/link from the UI.
 	if wa.LoggedIn() {
-		if err := wa.Connect(ctx); err != nil {
-			logger.Error("initial connect failed; auto-reconnect will retry", "err", err)
-		}
+		go func() { // a slow dial must not hold up a shutdown
+			if err := wa.Connect(ctx); err != nil {
+				logger.Error("initial connect failed; will retry", "err", err)
+			}
+		}()
 	}
 
 	select {
@@ -171,11 +179,12 @@ func run(dataDir string, mediaCacheMB int, logger *slog.Logger) error {
 		}
 	}
 
+	// Downloads first: Shutdown waits for the requests that wait for them.
+	_ = mediaMgr.Close()
 	shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shCtx)
 	wa.Disconnect()
-	_ = mediaMgr.Close()
 	_ = st.Close()
 	return nil
 }

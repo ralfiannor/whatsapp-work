@@ -9,6 +9,7 @@ package app_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -31,21 +32,25 @@ type mediaSent struct {
 	chat, mime, filename, caption string
 	data                          []byte
 	reply                         *core.ReplyRef
+	mentioned                     []string
 }
 
 type fakeWA struct {
-	mu        sync.Mutex
-	evCh      chan core.RawEvent
-	sendErr   error
-	sent      []sentCall
-	marked    []markCall
-	media     []mediaSent
-	reacts    []reactCall
-	revokes   []revokeCall
-	revokeErr error
-	logouts   int
-	links     int
-	loggedIn  bool
+	mu         sync.Mutex
+	evCh       chan core.RawEvent
+	sendErr    error
+	sent       []sentCall
+	marked     []markCall
+	media      []mediaSent
+	reacts     []reactCall
+	revokes    []revokeCall
+	revokeErr  error
+	mutes      []muteCall
+	pins       []pinCall
+	settingErr error
+	logouts    int
+	links      int
+	loggedIn   bool
 	// usync directory answers (jid -> verified business name).
 	userNames      map[string]string
 	userNamesErr   error
@@ -62,6 +67,14 @@ type markCall struct {
 }
 type reactCall struct {
 	chat, target, emoji string
+}
+type muteCall struct {
+	chat  string
+	until int64
+}
+type pinCall struct {
+	chat   string
+	pinned bool
 }
 type revokeCall struct {
 	chat, id string
@@ -99,6 +112,9 @@ func (f *fakeWA) GroupInfoName(ctx context.Context, g string) (string, error) {
 func (f *fakeWA) ResolveLIDs(ctx context.Context) map[string]string {
 	return map[string]string{"999000111222333@lid": alice}
 }
+func (f *fakeWA) ResolvePhones(ctx context.Context) map[string]string {
+	return map[string]string{alice: "999000111222333@lid"}
+}
 
 func (f *fakeWA) UserNames(ctx context.Context, jids []string) (map[string]string, error) {
 	f.mu.Lock()
@@ -126,9 +142,9 @@ func (f *fakeWA) SendText(ctx context.Context, chat, text string, reply *core.Re
 	return core.SendAck{MessageID: "SRV" + text, Timestamp: 1700000999}, nil
 }
 
-func (f *fakeWA) SendMedia(ctx context.Context, chatJID string, data []byte, mime, filename, caption string, reply *core.ReplyRef) (core.SendAck, *core.MediaMeta, error) {
+func (f *fakeWA) SendMedia(ctx context.Context, chatJID string, data []byte, mime, filename, caption string, reply *core.ReplyRef, mentioned []string) (core.SendAck, *core.MediaMeta, error) {
 	f.mu.Lock()
-	f.media = append(f.media, mediaSent{chatJID, mime, filename, caption, data, reply})
+	f.media = append(f.media, mediaSent{chatJID, mime, filename, caption, data, reply, mentioned})
 	f.mu.Unlock()
 	md := &core.MediaMeta{Kind: "image", MIME: mime, Size: int64(len(data)), URL: "u", DirectPath: "/p"}
 	switch {
@@ -161,6 +177,20 @@ func (f *fakeWA) RevokeMessage(ctx context.Context, chat, id string) error {
 	f.revokes = append(f.revokes, revokeCall{chat, id})
 	f.mu.Unlock()
 	return f.revokeErr
+}
+
+func (f *fakeWA) SetChatMute(ctx context.Context, chat string, until int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mutes = append(f.mutes, muteCall{chat, until})
+	return f.settingErr
+}
+
+func (f *fakeWA) SetChatPinned(ctx context.Context, chat string, pinned bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pins = append(f.pins, pinCall{chat, pinned})
+	return f.settingErr
 }
 
 func (f *fakeWA) push(ev core.RawEvent) { f.evCh <- ev }
@@ -403,7 +433,7 @@ func TestSendMediaPersistsAndEmits(t *testing.T) {
 		t.Fatal(err)
 	}
 	img := []byte("fakejpegbytes")
-	m, err := app.SendMedia(ctx, alice, img, "image/jpeg", "", "look at this", nil)
+	m, err := app.SendMedia(ctx, alice, img, "image/jpeg", "", "look at this", nil, []string{group, "junk"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,6 +448,9 @@ func TestSendMediaPersistsAndEmits(t *testing.T) {
 	wa.mu.Unlock()
 	if sent != 1 {
 		t.Fatalf("SendMedia calls = %d", sent)
+	}
+	if got := wa.media[0].mentioned; !slices.Equal(got, m.MentionedJIDs) || slices.Contains(got, "junk") {
+		t.Fatalf("mentions on the wire = %v, stored = %v", got, m.MentionedJIDs)
 	}
 	// Row durable + media row attached (re-download material).
 	row, err := st.GetMessage(ctx, m.ID)

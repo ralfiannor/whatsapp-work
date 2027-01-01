@@ -12,6 +12,9 @@ final class AppState: ObservableObject {
 
     @Published var screen: Screen = .login
     @Published var connectionState: String = "logged_out"
+    /// Why WhatsApp refuses this account or version, in the core's words; nil
+    /// for ordinary connection trouble.
+    @Published private(set) var connectionNotice: String?
     /// Last confirmed WS activity — healthy stream makes the 15s poll redundant.
     var lastWSActivityAt: Date?
     @Published var qrCode: String?
@@ -112,6 +115,10 @@ final class AppState: ObservableObject {
         let messageID: String
     }
     @Published var pendingAnchor: PendingAnchor?
+    /// Bumped when a page load for `pendingAnchor`'s chat has finished. The
+    /// row count alone misses a jump inside a chat that is already loaded:
+    /// the fetched page matches what is there and nothing changes.
+    @Published private(set) var anchorRequest: UInt64 = 0
     /// Mention composition: jid → "@label" recorded as the user picks
     /// suggestions (autocomplete or context menu); sent as mentioned_jids.
     @Published var mentionTargets: [String: String] = [:]
@@ -158,6 +165,8 @@ final class AppState: ObservableObject {
     private let reconnectSleep: @MainActor (TimeInterval) async -> Void
     private let attachmentLoad: @Sendable (URL, Int64) async throws -> Data
     private let dockBadgeSink: @MainActor (String?) -> Void
+    private let notificationSink: @MainActor (UNNotificationRequest) -> Void
+    private let clearNotifications: @MainActor () -> Void
     private let pendingMessageTimestamp: @MainActor () -> Int64
     private let performanceSignposts: PerformanceSignpostLifecycle
     private var pollTimer: Timer?
@@ -200,6 +209,21 @@ final class AppState: ObservableObject {
     /// text ("@<digits>") on the bus; echo reconciliation matches either form
     /// via this snapshot taken at send time.
     private var wireTextByTemp: [Int64: String] = [:]
+    /// Mention targets of failed sends. The chat's own target map is cleared
+    /// by the next successful send, and a retry without them went out as
+    /// plain "@Name" text that pings nobody.
+    private var mentionTargetsByFailedTemp: [Int64: [String: String]] = [:]
+    /// Local chat-row changes in arrival order, and the last one per chat: a
+    /// chat page requested before a change must not undo it.
+    private var chatEventClock: UInt64 = 0
+    private var chatEventStamps: [String: UInt64] = [:]
+    /// Newest durable row each loaded transcript had when live events were
+    /// last interrupted. Rows between it and the next page are unknown.
+    private var transcriptGapAfter: [String: Int64] = [:]
+    /// Chats whose captured unread boundary was acknowledged by a read.
+    private var acknowledgedBoundaries: Set<String> = []
+    /// Notifications waiting for their chat's row (name, mute, work flag).
+    private var heldNotifications: [String: Message] = [:]
     /// Attachment work is owned by the installed runtime generation. A
     /// replacement invalidates both file-load continuations and in-flight
     /// upload results before they can mutate the replacement session.
@@ -235,7 +259,15 @@ final class AppState: ObservableObject {
             try await AttachmentLoader.load(url: url, maxBytes: maxBytes)
         },
         dockBadgeSink: @escaping @MainActor (String?) -> Void = { label in
-            NSApplication.shared.dockTile.badgeLabel = label
+            // Every write redraws the Dock tile, and this runs per event batch.
+            let tile = NSApplication.shared.dockTile
+            if tile.badgeLabel != label { tile.badgeLabel = label }
+        },
+        notificationSink: @escaping @MainActor (UNNotificationRequest) -> Void = { request in
+            UNUserNotificationCenter.current().add(request)
+        },
+        clearNotifications: @escaping @MainActor () -> Void = {
+            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         },
         pendingMessageTimestamp: @escaping @MainActor () -> Int64 = {
             Int64(Date().timeIntervalSince1970)
@@ -253,6 +285,8 @@ final class AppState: ObservableObject {
         self.reconnectSleep = reconnectSleep
         self.attachmentLoad = attachmentLoad
         self.dockBadgeSink = dockBadgeSink
+        self.notificationSink = notificationSink
+        self.clearNotifications = clearNotifications
         self.pendingMessageTimestamp = pendingMessageTimestamp
         if let runtimeClient { connectionRefresh.install(runtimeClient) }
     }
@@ -306,15 +340,22 @@ final class AppState: ObservableObject {
 
     func installRuntimeClient(_ client: AppRuntimeClient) {
         invalidateAttachmentOperations()
-        invalidateTextSendOperations()
+        invalidateTextSendOperations(rows: .removeInFlight)
         connectionRefresh.install(client)
         runtimeClient = client
         api = client.api
     }
 
     func cancelForUnavailableSidecar() {
+        // What the core still managed to say counts: an echo waiting here
+        // means its message was sent.
+        eventBatcher?.flush()
+        eventBatcher = nil
         invalidateAttachmentOperations()
-        invalidateTextSendOperations()
+        // The same account comes back with the core: what was being sent
+        // stays as a failed row with Retry instead of vanishing.
+        invalidateTextSendOperations(rows: .markFailed)
+        noteTranscriptGap()
         connectionRefresh.cancel()
         wsReconnectTask?.cancel()
         wsReconnectTask = nil
@@ -332,18 +373,25 @@ final class AppState: ObservableObject {
     /// hints and a reconnect means a possible seq gap.
     private var wsReconnectAttempts = 0
     private var wsLifecycle = WebSocketLifecycle()
+    private var eventBatcher: EventBatcher?
     private var wsReconnectTask: Task<Void, Never>?
 
     private func connectWS(_ client: AppRuntimeClient) async {
         guard isCurrentRefreshClient(client) else { return }
+        eventBatcher?.flush()
         let generation = wsLifecycle.replaceConnection()
         lastWSActivityAt = nil
+        let batcher = EventBatcher(sleep: client.eventSleep) { [weak self] events in
+            guard let self, self.wsLifecycle.acceptsActivity(for: generation) else { return }
+            self.apply(events)
+        }
+        eventBatcher = batcher
         await client.connectEvents { [weak self] event in
             Task { @MainActor in
                 guard let self, self.wsLifecycle.acceptsActivity(for: generation) else { return }
                 self.lastWSActivityAt = Date()
                 self.wsReconnectAttempts = 0
-                self.apply(event)
+                batcher.add(event)
             }
         } onHeartbeat: { [weak self] in
             Task { @MainActor in
@@ -352,7 +400,10 @@ final class AppState: ObservableObject {
                 self.wsReconnectAttempts = 0
             }
         } onDisconnect: { [weak self] in
-            Task { @MainActor in self?.scheduleWSReconnect(for: generation) }
+            Task { @MainActor in
+                batcher.flush()
+                self?.scheduleWSReconnect(for: generation)
+            }
         } onGap: { [weak self] in
             // Events were dropped server-side on a live socket: refetch per
             // the protocol's seq-gap contract. Pings keep arriving, so the
@@ -361,6 +412,8 @@ final class AppState: ObservableObject {
                 guard let self,
                       self.wsLifecycle.acceptsActivity(for: generation),
                       self.isCurrentRefreshClient(client) else { return }
+                batcher.flush()
+                self.noteTranscriptGap()
                 _ = self.startConnectionRefresh(.reconnect, client: client)
             }
         }
@@ -432,6 +485,7 @@ final class AppState: ObservableObject {
     private func scheduleWSReconnect(for generation: UInt64) {
         guard wsLifecycle.acceptsActivity(for: generation) else { return }
         lastWSActivityAt = nil
+        noteTranscriptGap()
         guard runtimeClient != nil, connectionState != "logged_out",
               wsLifecycle.shouldScheduleReconnect(for: generation)
         else { return }
@@ -454,9 +508,24 @@ final class AppState: ObservableObject {
 
     // MARK: event application (ordered by arrival; idempotent patches)
 
+    /// Applies one batch as one update: the list is sorted, coalesced rows
+    /// are written and the badge is counted once, however many events came.
+    private func apply(_ events: [CoreEvent]) {
+        defersChatSort = true
+        for event in events { apply(event) }
+        defersChatSort = false
+        if chatSortPending { sortChats() }
+        flushRowUpdates()
+        if events.contains(where: \.affectsDockBadge) { updateDockBadge() }
+    }
+
+    private var defersChatSort = false
+    private var chatSortPending = false
+
     private func apply(_ event: CoreEvent) {
         switch event {
-        case .connectionChanged(let state, _):
+        case .connectionChanged(let state, _, let notice):
+            connectionNotice = notice
             handleConnectionState(state)
         case .qr(let code, _):
             sidecar.handleSleepSignal(.qr)
@@ -476,24 +545,34 @@ final class AppState: ObservableObject {
             if tracksIncomingVisibility, upsertResult != .inserted {
                 performanceSignposts.cancelVisibleRow(rowID: m.id)
             }
+            let knownChat = chatRecord(m.chat_jid)
             bumpChat(with: m)
-            if !m.from_me && m.chat_jid != selectedChat {
-                notify(m)
+            // The open chat is only "seen" while the app is in front.
+            if !m.from_me && (m.chat_jid != selectedChat || !NSApplication.shared.isActive) {
+                if let knownChat {
+                    notify(m, chat: knownChat)
+                } else {
+                    holdNotification(m)
+                }
             }
             if sidebarTab == .inbox {
                 scheduleInboxRefresh()
             }
         case .messageUpdated(let m):
-            // Coalesced: receipt/reaction/edit storms in busy groups arrive
-            // as bursts of events for the same rows — buffer and commit once
-            // per window instead of one array write + render pass each.
-            bufferRowUpdate(m)
+            // Receipt/reaction/edit storms in busy groups arrive as bursts of
+            // events for the same rows: written once per batch.
+            pendingRowUpdates[m.id] = m
         case .chatUpdated(let c):
+            stampChatEvent(c.jid)
             readCommitAction.observe(c.jid, unreadCount: c.unread_count)
+            serverChats[c.jid] = c
+            if let held = heldNotifications.removeValue(forKey: c.jid) {
+                notify(held, chat: c)
+            }
             if let i = chats.firstIndex(where: { $0.jid == c.jid }) {
                 // Identical row → no state write, no re-render churn. The
-                // work/star flags participate: chat.updated is the ONLY
-                // echo after "Mark as Work Group"/"Star" actions.
+                // flags participate: chat.updated is the ONLY echo after the
+                // work/star/pin/mute actions.
                 let cur = chats[i]
                 guard cur.display_name != c.display_name
                     || cur.last_message_ts != c.last_message_ts
@@ -502,11 +581,14 @@ final class AppState: ObservableObject {
                     || cur.mentioned_unread != c.mentioned_unread
                     || cur.is_pinned != c.is_pinned
                     || cur.is_muted != c.is_muted
+                    || cur.muted_until != c.muted_until
                     || cur.is_starred != c.is_starred
                     || cur.is_work != c.is_work else { break }
                 chats[i] = c
+                if cur.muted_until != c.muted_until { scheduleMuteExpiry() }
             } else {
                 chats.insert(c, at: 0)
+                if c.muted_until != nil { scheduleMuteExpiry() }
             }
             mergeLID(c)
             sortChats()
@@ -517,13 +599,15 @@ final class AppState: ObservableObject {
             } else if chatFilter == "mentions" && c.mentioned_unread == 0 {
                 chats.removeAll { $0.jid == c.jid }
             }
-        case .chatRemoved(let jid):
+        case .chatRemoved(let jid, let mergedInto):
             // A chat row folded into another (LID→phone merge) or dropped
             // server-side: purge the stale copy or it shows as a duplicate
             // thread next to its twin.
             let logicalAliases = logicalChatAliases(for: jid)
             tombstoneTextSendOperations(in: logicalAliases)
             chats.removeAll { $0.jid == jid }
+            serverChats.removeValue(forKey: jid)
+            heldNotifications.removeValue(forKey: jid)
             messagesByChat.removeValue(forKey: jid)
             for alias in logicalAliases {
                 optimisticRowsByChat.removeValue(forKey: alias)
@@ -536,8 +620,13 @@ final class AppState: ObservableObject {
                     && !logicalAliases.contains($0.value.removedTemp.chat_jid)
             }
             transcriptRetention.remove(jid)
+            if let mergedInto, let typed = draftStore.removeValue(forKey: jid), !typed.isEmpty,
+               (draftStore[mergedInto] ?? "").isEmpty {
+                draftStore[mergedInto] = typed
+            }
             if selectedChat == jid {
-                selectedChat = nil
+                // A fold keeps the conversation open under its phone JID.
+                selectedChat = mergedInto
             }
             enforceTranscriptRetention()
         case .contactsUpdated:
@@ -556,12 +645,12 @@ final class AppState: ObservableObject {
             // The event carries the full media meta — patch the row in place
             // instead of refetching a 50-message page for one row. Same
             // coalescing window as receipts (media progress arrives in bursts).
-            if var list = messagesByChat[chat],
-               let i = list.firstIndex(where: { $0.id == rowID }) {
-                var m = list[i]
+            // Patch the buffered version when there is one: starting from the
+            // visible row would drop the edit or receipt waiting in it.
+            if var m = pendingRowUpdates[rowID]
+                ?? messagesByChat[chat]?.first(where: { $0.id == rowID }) {
                 m.media = media
-                pendingRowUpdates[m.id] = m
-                scheduleRowUpdateFlush()
+                pendingRowUpdates[rowID] = m
             }
         case .reaction:
             // Reactions also arrive as message.updated; nothing extra here.
@@ -569,7 +658,6 @@ final class AppState: ObservableObject {
         case .ping:
             break
         }
-        if event.affectsDockBadge { updateDockBadge() }
     }
 
     func handleConnectionState(_ state: String) {
@@ -584,45 +672,25 @@ final class AppState: ObservableObject {
             clearSessionData()
         } else if state == "connected", let client = runtimeClient {
             scheduleContactNameRefreshes(for: client)
+            if ownJIDValue == nil {
+                // Linked after this socket opened: only /session names the
+                // account (own-mention highlighting, sender of own rows).
+                Task { await refreshSession(client, includeChats: false) }
+            }
         }
     }
 
     // MARK: row-update coalescing (receipts / reactions / edits / media)
 
-    /// Newest full Message per rowid — later events in the window replace
+    /// Newest full Message per rowid — later events in the batch replace
     /// earlier ones, so the flush applies only the final state.
     private var pendingRowUpdates: [Int64: Message] = [:]
-    private var rowUpdateFlushTask: Task<Void, Never>?
-    /// Receipts/edits are allowed ~120 ms of latency (imperceptible); a
-    /// 200-receipt burst then costs ONE array write + render pass instead of
-    /// 200. Incoming messages bypass this entirely (apply → upsert directly).
-    private var lastRowUpdateFlush: Date?
-
-    private func bufferRowUpdate(_ m: Message) {
-        pendingRowUpdates[m.id] = m
-        scheduleRowUpdateFlush()
-    }
-
-    /// Leading-edge flush when idle (first event applies fast), trailing
-    /// window while bursts continue — same shape as scheduleSyncDrivenRefresh.
-    private func scheduleRowUpdateFlush() {
-        rowUpdateFlushTask?.cancel()
-        rowUpdateFlushTask = Task { @MainActor in
-            if let last = lastRowUpdateFlush {
-                let wait = 0.12 - Date().timeIntervalSince(last)
-                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-            }
-            guard !Task.isCancelled else { return }
-            flushRowUpdates()
-        }
-    }
 
     private func flushRowUpdates() {
         guard !pendingRowUpdates.isEmpty else { return }
         let updates = pendingRowUpdates
         pendingRowUpdates = [:]
-        lastRowUpdateFlush = Date()
-        // One array rebuild + ONE publish per chat per window — a 200-receipt
+        // One array rebuild + ONE publish per chat per batch — a 200-receipt
         // burst lands as a single state write, not two hundred.
         var byChat: [String: [Int64: Message]] = [:]
         for m in updates.values {
@@ -635,6 +703,12 @@ final class AppState: ObservableObject {
                 if let i = list.firstIndex(where: { $0.id == rowID }) {
                     if list[i] == m { continue } // unchanged row: no invalidation churn
                     list[i] = m
+                } else if let oldest = list.first(where: { $0.id > 0 }),
+                          MessageTimelineOrder.precedes(m, oldest) {
+                    // Older than the loaded window (a reaction or edit on a
+                    // message from last month). Inserting it would make it
+                    // the paging cursor and skip everything in between.
+                    continue
                 } else {
                     list.append(m)
                     MessageTimelineOrder.sort(&list)
@@ -818,10 +892,23 @@ final class AppState: ObservableObject {
         enforceTranscriptRetention()
     }
 
+    /// What happens to optimistic rows when their runtime goes away.
+    private enum OptimisticRowDisposition {
+        /// Logout: the account is gone.
+        case removeAll
+        /// Another client takes over: its sends are its own; rows that
+        /// already failed keep their Retry.
+        case removeInFlight
+        /// The core died: rows still in flight become failed ones.
+        case markFailed
+        /// The caller drops every transcript itself.
+        case untouched
+    }
+
     /// Invalidates every continuation owned by the previous runtime/session.
     /// Temporary IDs are monotonic for the AppState lifetime, so removing only
     /// negative rows cannot collide with a later account's sends.
-    private func invalidateTextSendOperations(removeRows: Bool = true) {
+    private func invalidateTextSendOperations(rows disposition: OptimisticRowDisposition = .removeAll) {
         textSendGeneration &+= 1
         let instrumentedTempIDs = Set(activeTextOperationChatsByTemp.keys)
             .union(protectedOptimisticChatsByTemp.keys)
@@ -832,23 +919,40 @@ final class AppState: ObservableObject {
         let hadOwnership = !activeTextOperationChatsByTemp.isEmpty
             || !protectedOptimisticChatsByTemp.isEmpty
             || !provisionalEchoesByTemp.isEmpty
-        var removedRows = false
-        if removeRows {
+        var changedRows = false
+        var keptTemps: [Int64: String] = [:]
+        if disposition != .untouched {
             var retained = messagesByChat
-            for (chat, rows) in messagesByChat {
-                let withoutOptimistic = rows.filter { $0.id >= 0 }
-                guard withoutOptimistic.count != rows.count else { continue }
-                retained[chat] = trimmedTranscript(withoutOptimistic, for: chat)
-                removedRows = true
+            for (chat, rows) in messagesByChat where rows.contains(where: { $0.id < 0 }) {
+                let updated: [Message] = rows.compactMap { row in
+                    guard row.id < 0 else { return row }
+                    switch disposition {
+                    case .removeAll, .untouched:
+                        return nil
+                    case .removeInFlight:
+                        return row.receipt_status == "failed" ? row : nil
+                    case .markFailed:
+                        var failed = row
+                        failed.receipt_status = "failed"
+                        return failed
+                    }
+                }
+                for row in updated where row.id < 0 { keptTemps[row.id] = chat }
+                guard updated != rows else { continue }
+                retained[chat] = trimmedTranscript(updated, for: chat)
+                changedRows = true
             }
-            if removedRows { messagesByChat = retained }
+            if changedRows { messagesByChat = retained }
         }
-        optimisticRowsByChat = [:]
+        // Kept rows stay protected from transcript eviction, like any other
+        // failed row.
+        protectedOptimisticChatsByTemp = keptTemps
+        optimisticRowsByChat = keptTemps.values.reduce(into: [:]) { $0[$1, default: 0] += 1 }
         activeTextOperationChatsByTemp = [:]
         wireTextByTemp = [:]
-        protectedOptimisticChatsByTemp = [:]
+        mentionTargetsByFailedTemp = mentionTargetsByFailedTemp.filter { keptTemps[$0.key] != nil }
         provisionalEchoesByTemp = [:]
-        if removeRows && (removedRows || hadOwnership) {
+        if disposition != .untouched && (changedRows || hadOwnership) {
             enforceTranscriptRetention()
         }
     }
@@ -890,19 +994,67 @@ final class AppState: ObservableObject {
 
     /// Merges a fetched page into a chat without dropping rows that arrived
     /// via WS (or optimistic sends) while the fetch was in flight: keep the
-    /// fetched rows plus any local-only newer/temp rows.
+    /// fetched rows plus any local-only newer/temp rows. Older loaded pages
+    /// survive too while the page connects to them — a reconnect must not
+    /// throw a reader out of the history they scrolled to.
     private func mergeMessages(_ page: [Message], into chat: String) {
-        let existing = messagesByChat[chat] ?? []
+        let existing = failedRowsReconciled(messagesByChat[chat] ?? [], with: page)
         let pageIDs = Set(page.map(\.id))
         let newest = page.max(by: MessageTimelineOrder.precedes)
+        let oldest = page.min(by: MessageTimelineOrder.precedes)
+        let connected: Bool
+        if let lastSeen = transcriptGapAfter.removeValue(forKey: chat) {
+            connected = pageIDs.contains(lastSeen)
+        } else {
+            connected = existing.contains { $0.id > 0 && pageIDs.contains($0.id) }
+        }
         let extras = existing.filter { row in
-            row.id < 0 || (!pageIDs.contains(row.id)
-                && (newest.map { MessageTimelineOrder.precedes($0, row) } ?? true))
+            if row.id < 0 { return true }
+            if pageIDs.contains(row.id) { return false }
+            guard let newest, let oldest else { return true }
+            return MessageTimelineOrder.precedes(newest, row)
+                || (connected && MessageTimelineOrder.precedes(row, oldest))
         }
         var merged = page + extras
         MessageTimelineOrder.sort(&merged)
         messagesByChat[chat] = trimmedTranscript(merged, for: chat)
         touchTranscript(chat)
+    }
+
+    /// A send reported as failed (the core died, the socket dropped) can
+    /// still have gone out. When its durable row first shows up in a page,
+    /// drop the failed copy: its Retry would send the message twice.
+    private func failedRowsReconciled(_ rows: [Message], with page: [Message]) -> [Message] {
+        guard rows.contains(where: { $0.id < 0 && $0.receipt_status == "failed" }) else { return rows }
+        var rows = rows
+        let known = Set(rows.map(\.id))
+        for sent in MessageTimelineOrder.ordered(page) where sent.from_me && !known.contains(sent.id) {
+            // Oldest failed send first. The core keeps trying for up to two
+            // minutes, and the temp row carries this Mac's clock, the durable
+            // one the server's. The same text sent much later, or from the
+            // phone, is another message.
+            let candidate = rows.indices.filter { index in
+                let row = rows[index]
+                return row.id < 0 && row.receipt_status == "failed" && row.text == sent.text
+                    && activeTextOperationChatsByTemp[row.id] == nil
+                    && (-120...240).contains(sent.timestamp - row.timestamp)
+            }.max { rows[$0].id < rows[$1].id }
+            guard let candidate else { continue }
+            let temp = rows.remove(at: candidate)
+            mentionTargetsByFailedTemp.removeValue(forKey: temp.id)
+            _ = finishOptimisticProtection(forTempID: temp.id)
+        }
+        return rows
+    }
+
+    /// Live events may have been missed from here on: remember where every
+    /// loaded transcript stood. An earlier unresolved gap stays the marker.
+    private func noteTranscriptGap() {
+        for (chat, rows) in messagesByChat where transcriptGapAfter[chat] == nil {
+            if let newest = rows.last(where: { $0.id > 0 }) {
+                transcriptGapAfter[chat] = newest.id
+            }
+        }
     }
 
     /// A WS echo of an own message proves the send (or a timed-out one)
@@ -1026,16 +1178,27 @@ final class AppState: ObservableObject {
 
     /// Recency ordering: newest last message first (jid DESC breaks
     /// timestamps shared by many chats, matching the server's keyset
-    /// cursor). Focus Mode hoists work contacts and work groups above
-    /// everything else; both buckets keep the same recency order inside.
+    /// cursor), pinned chats above the rest. Focus Mode hoists work contacts
+    /// and work groups above everything else; both buckets keep the same
+    /// pinned-then-recency order inside.
     private func sortChats() {
+        guard !defersChatSort else {
+            chatSortPending = true
+            return
+        }
+        chatSortPending = false
+        chats = sortedForSidebar(chats)
+    }
+
+    private func sortedForSidebar(_ rows: [Chat]) -> [Chat] {
         let focusMode = focusMode
-        chats.sort { a, b in
+        return rows.sorted { a, b in
             if focusMode {
                 let aWork = (a.is_work ?? false) || (a.is_starred ?? false)
                 let bWork = (b.is_work ?? false) || (b.is_starred ?? false)
                 if aWork != bWork { return aWork }
             }
+            if a.is_pinned != b.is_pinned { return a.is_pinned }
             let at = a.last_message_ts ?? 0
             let bt = b.last_message_ts ?? 0
             return at > bt || (at == bt && a.jid > b.jid)
@@ -1061,28 +1224,58 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func stampChatEvent(_ jid: String) {
+        chatEventClock &+= 1
+        chatEventStamps[jid] = chatEventClock
+    }
+
+    /// Best known row of a chat, including one the active filter hides.
+    private func chatRecord(_ jid: String) -> Chat? {
+        chats.first(where: { $0.jid == jid }) ?? serverChats[jid]
+    }
+
+    /// One-line text of a message for the chat list and notifications. An
+    /// uncaptioned photo has no text at all.
+    private func previewText(for m: Message) -> String {
+        if let text = m.text, !text.isEmpty { return text }
+        if let label = MessageTextRenderer.placeholderLabel(m) { return label }
+        return m.media?.kind.capitalized ?? ""
+    }
+
+    /// Stand-in for a chat the core has not described yet.
+    private func minimalChat(for m: Message) -> Chat {
+        let isGroup = m.chat_jid.hasSuffix("@g.us")
+        return Chat(jid: m.chat_jid,
+                    kind: isGroup ? "group" : "direct",
+                    display_name: isGroup ? "Group" : nameFor(m.chat_jid),
+                    last_message_ts: m.timestamp,
+                    last_preview: previewText(for: m),
+                    unread_count: 1, mentioned_unread: 0,
+                    is_pinned: false, is_muted: false)
+    }
+
     private func bumpChat(with m: Message) {
+        stampChatEvent(m.chat_jid)
         if let i = chats.firstIndex(where: { $0.jid == m.chat_jid }) {
             if chats[i].lid == nil, let lid = knownChatLIDs[m.chat_jid] {
                 chats[i].lid = lid
             }
-            chats[i].last_message_ts = m.timestamp
-            chats[i].last_preview = m.text ?? (m.media?.kind.capitalized ?? "")
+            // Offline catch-up can deliver an older message after a newer
+            // one; it must not become the chat's latest line.
+            if m.from_me || m.timestamp >= (chats[i].last_message_ts ?? 0) {
+                chats[i].last_message_ts = m.timestamp
+                chats[i].last_preview = previewText(for: m)
+            }
         } else if passesChatFilter(m) {
             if let known = serverChats[m.chat_jid] {
                 // Known to the server but not in the visible window yet.
                 var c = known
                 c.last_message_ts = m.timestamp
-                c.last_preview = m.text ?? (m.media?.kind.capitalized ?? "")
+                c.last_preview = previewText(for: m)
                 chats.insert(c, at: 0)
             } else {
                 // Truly unseen chat: minimal row + fetch the authoritative one.
-                chats.insert(Chat(jid: m.chat_jid,
-                                  kind: m.chat_jid.hasSuffix("@g.us") ? "group" : "direct",
-                                  display_name: m.chat_jid, last_message_ts: m.timestamp,
-                                  last_preview: m.text ?? (m.media?.kind.capitalized ?? ""),
-                                  unread_count: 1, mentioned_unread: 0,
-                                  is_pinned: false, is_muted: false), at: 0)
+                chats.insert(minimalChat(for: m), at: 0)
                 scheduleServerRefresh()
             }
         }
@@ -1153,16 +1346,19 @@ final class AppState: ObservableObject {
     /// repeat (AUTOINCREMENT), but every id-keyed cache must still go or a
     /// stale entry surfaces the PREVIOUS account's content after re-link.
     private func clearSessionData() {
+        clearNotifications() // they show messages of the account that is gone
         performanceSignposts.clearPending()
         activeChatSwitchMeasurement = nil
         readyChatSwitchMeasurement = nil
         invalidateAttachmentOperations()
-        invalidateTextSendOperations(removeRows: false)
+        invalidateTextSendOperations(rows: .untouched)
         connectionRefresh.cancelWorkKeepingClient()
         wsReconnectTask?.cancel()
         wsReconnectTask = nil
         contactNamesReloadTask?.cancel()
         contactNamesReloadTask = nil
+        muteExpiryTask?.cancel()
+        muteExpiryTask = nil
         lastWSActivityAt = nil
         chats = []
         messagesByChat = [:]
@@ -1190,7 +1386,15 @@ final class AppState: ObservableObject {
         chatsNextCursor = nil
         serverChats = [:]
         inbox = nil
-        notificationChats = [:]
+        ownJIDValue = nil
+        knownChatLIDs = [:]
+        chatEventStamps = [:]
+        transcriptGapAfter = [:]
+        acknowledgedBoundaries = []
+        heldNotifications = [:]
+        pendingAnchor = nil
+        profileRequest = nil
+        deleteTarget = nil
         lastContactsLoad = nil
         syncProgress = nil
         unreadBoundaries = [:]
@@ -1201,8 +1405,6 @@ final class AppState: ObservableObject {
         mentionGenerations = ChatMentionGenerationStore()
         replyStore.clear()
         pendingRowUpdates = [:]
-        rowUpdateFlushTask?.cancel()
-        rowUpdateFlushTask = nil
         updateDockBadge()
     }
 
@@ -1220,6 +1422,7 @@ final class AppState: ObservableObject {
         guard let s = try? await client.sessionInfo(), isCurrentRefreshClient(client) else { return false }
 
         connectionState = s.state
+        if connectionNotice != s.notice { connectionNotice = s.notice }
         if s.state == "logged_out" {
             sidecar.handleSleepSignal(.logout)
         } else if s.qr != nil {
@@ -1227,7 +1430,13 @@ final class AppState: ObservableObject {
         } else if let sync = s.sync {
             sidecar.handleSleepSignal(.syncProgress(stage: sync.stage))
         }
-        if let acc = s.account { ownJIDValue = acc }
+        if s.state == "logged_out", screen == .main {
+            // The logout event was missed (socket down, core restarted): the
+            // old account's chats must not stay on screen.
+            handleConnectionState(s.state)
+            return false
+        }
+        if let acc = s.account, !acc.isEmpty { ownJIDValue = acc }
         adoptSessionState(s.state)
         if s.state == "connected" { scheduleContactNameRefreshes(for: client) }
         if includeChats && (s.state == "connected" || s.state == "connecting" || s.state == "offline") {
@@ -1276,11 +1485,13 @@ final class AppState: ObservableObject {
                     self.performanceSignposts.endSyncRefresh(syncRefresh, outcome: syncOutcome)
                 }
             }
+            self.eventBatcher?.flush() // already here: older than this request
+            let requestedAt = self.chatEventClock
             do {
                 let response = try await capturedClient.chats(filter: lease.filter)
                 guard self.connectionRefresh.accepts(lease, for: capturedClient),
                       self.isCurrentRefreshClient(capturedClient) else { return .cancelled }
-                self.applyChatsResponse(response, requestFilter: lease.filter)
+                self.applyChatsResponse(response, requestFilter: lease.filter, requestedAt: requestedAt)
                 self.updateDockBadge()
                 syncOutcome = .completed
                 return .succeeded
@@ -1293,18 +1504,29 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func applyChatsResponse(_ response: ChatsResponse, requestFilter: String, page: Bool = false) {
+    /// `requestedAt`: the chat-event clock when the request went out. Rows
+    /// that changed since then are newer than the response.
+    private func applyChatsResponse(_ response: ChatsResponse, requestFilter: String,
+                                    requestedAt: UInt64, page: Bool = false) {
+            let changedSince = { (jid: String) in (self.chatEventStamps[jid] ?? 0) > requestedAt }
             for c in response.chats {
                 mergeLID(c)
-                readCommitAction.observe(c.jid, unreadCount: c.unread_count)
+                if !changedSince(c.jid) {
+                    readCommitAction.observe(c.jid, unreadCount: c.unread_count)
+                }
             }
             if requestFilter == "all" {
+                let fresh = response.chats.map { c -> Chat in
+                    guard changedSince(c.jid), let held = serverChats[c.jid],
+                          (held.last_message_ts ?? 0) >= (c.last_message_ts ?? 0) else { return c }
+                    return held
+                }
                 if page {
                     // Continuation page: extend the server-authoritative
                     // map, never shrink it back to just this page.
-                    for c in response.chats { serverChats[c.jid] = c }
+                    for c in fresh { serverChats[c.jid] = c }
                 } else {
-                    serverChats = Dictionary(uniqueKeysWithValues: response.chats.map { ($0.jid, $0) })
+                    serverChats = Dictionary(uniqueKeysWithValues: fresh.map { ($0.jid, $0) })
                 }
                 chatsNextCursor = response.next_cursor
             } else {
@@ -1317,14 +1539,16 @@ final class AppState: ObservableObject {
             chatsLoaded = true
             if requestFilter == "all" {
                 // Merge: the server page wins, except for local rows that are
-                // newer (a message landed while the fetch was in flight) or
-                // absent from the page but known locally.
+                // newer (a message landed, or the chat was read, while the
+                // fetch was in flight) or absent from the page but known
+                // locally. A higher local unread count alone proves nothing:
+                // the chat may have been read on the phone.
                 var byJID = Dictionary(uniqueKeysWithValues: response.chats.map { ($0.jid, $0) })
                 for local in chats {
                     if let server = byJID[local.jid] {
                         let localTS = local.last_message_ts ?? 0
                         let serverTS = server.last_message_ts ?? 0
-                        if localTS > serverTS || local.unread_count > server.unread_count {
+                        if localTS > serverTS || (localTS == serverTS && changedSince(local.jid)) {
                             byJID[local.jid] = local
                         }
                     } else {
@@ -1339,6 +1563,30 @@ final class AppState: ObservableObject {
                 chats = response.chats
             }
             sortChats()
+            scheduleMuteExpiry()
+    }
+
+    /// A timed mute ends without an event: redraw the list at the next deadline.
+    private func scheduleMuteExpiry() {
+        muteExpiryTask?.cancel()
+        muteExpiryTask = nil
+        let now = Date().timeIntervalSince1970
+        // "Until unmuted" is a deadline in the year 9999; no need to wait for it.
+        let farthest: TimeInterval = now + 400 * 86_400
+        var next: TimeInterval = farthest
+        for chat in chats {
+            guard let until = chat.muted_until else { continue }
+            let deadline = TimeInterval(until)
+            if deadline > now, deadline < next { next = deadline }
+        }
+        guard next < farthest else { return }
+        let delay: TimeInterval = next - now + 0.5
+        muteExpiryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.objectWillChange.send()
+            self.scheduleMuteExpiry()
+        }
     }
 
     /// Contact names power transcript sender labels (server-side resolution
@@ -1360,9 +1608,11 @@ final class AppState: ObservableObject {
               let api, let captured = runtimeClient, !loadingMoreChats else { return }
         loadingMoreChats = true
         defer { loadingMoreChats = false }
+        eventBatcher?.flush()
+        let requestedAt = chatEventClock
         if let response = try? await api.chats(limit: 199, cursor: cursor, filter: "all") {
             guard isCurrentRefreshClient(captured) else { return }
-            applyChatsResponse(response, requestFilter: "all", page: true)
+            applyChatsResponse(response, requestFilter: "all", requestedAt: requestedAt, page: true)
         }
     }
 
@@ -1392,6 +1642,7 @@ final class AppState: ObservableObject {
     /// Debounced forced name-map reload for contacts.updated events (they
     /// can arrive in bursts while app-state sync replays).
     private var contactNamesReloadTask: Task<Void, Never>?
+    private var muteExpiryTask: Task<Void, Never>?
 
     private func scheduleContactNamesReload() {
         contactNamesReloadTask?.cancel()
@@ -1480,7 +1731,7 @@ final class AppState: ObservableObject {
     }
 
     /// Human fallback for JIDs without a stored name: never surfaces raw
-    /// identifiers like "97260054569119:7@lid" or "0@s.whatsapp.net".
+    /// identifiers like "999000111222333:7@lid" or "0@s.whatsapp.net".
     static func prettyJID(_ jid: String) -> String {
         if jid.hasPrefix("0@") { return "WhatsApp" }
         var user = jid.prefix(while: { $0 != "@" })
@@ -1605,7 +1856,9 @@ final class AppState: ObservableObject {
             pendingAnchor = nil
         }
         switchOpenedChat(to: chat)
-        markSelectionBrowsing()
+        // Only a real change reaches the List's observer: a mark left behind
+        // by re-opening the same chat would swallow the next click's read.
+        if selectedChat != chat { markSelectionBrowsing() }
         selectedChat = chat
         await loadPreview(request)
     }
@@ -1689,33 +1942,37 @@ final class AppState: ObservableObject {
         }
         guard previewLoadCoordinator.isCurrent(request), selectedChat == request.chatJID else { return }
         let liveUnreadCount = readCommitAction.value(for: request.chatJID)
-            ?? chats.first(where: { $0.jid == request.chatJID })?.unread_count
-            ?? serverChats[request.chatJID]?.unread_count
+            ?? chatRecord(request.chatJID)?.unread_count
         if let liveUnreadCount, liveUnreadCount > 0 {
             readCommitAction.observe(request.chatJID, unreadCount: liveUnreadCount)
         }
-        unreadBoundaries[request.chatJID] = UnreadBoundaryPolicy.refresh(
-            existing: unreadBoundaries[request.chatJID],
-            liveUnreadCount: liveUnreadCount,
-            messages: messagesByChat[request.chatJID] ?? []
-        )
+        refreshUnreadBoundary(for: request.chatJID, liveUnreadCount: liveUnreadCount)
+        if pendingAnchor?.chatJID == request.chatJID { anchorRequest &+= 1 }
         if request.chatJID.hasSuffix("@g.us") {
             Task { await loadMembers(for: request.chatJID) }
         }
     }
 
+    /// Re-resolves the chat's "N unread" divider. A boundary that was already
+    /// acknowledged gives way as soon as something new arrives: it used to
+    /// stay at the first unread of the session for good.
+    private func refreshUnreadBoundary(for chat: String, liveUnreadCount: Int?) {
+        if (liveUnreadCount ?? 0) > 0, acknowledgedBoundaries.remove(chat) != nil {
+            unreadBoundaries[chat] = nil
+        }
+        unreadBoundaries[chat] = UnreadBoundaryPolicy.refresh(
+            existing: unreadBoundaries[chat],
+            liveUnreadCount: liveUnreadCount,
+            messages: messagesByChat[chat] ?? []
+        )
+    }
+
     func commitRead(_ chat: String, source: ChatOpenSource) async {
         guard source.acknowledgesRead, let client = runtimeClient,
               isCurrentRefreshClient(client) else { return }
-        let fallbackUnread = chats.first(where: { $0.jid == chat })?.unread_count
-            ?? serverChats[chat]?.unread_count
-            ?? 0
+        let fallbackUnread = chatRecord(chat)?.unread_count ?? 0
         let unread = readCommitAction.value(for: chat) ?? fallbackUnread
-        unreadBoundaries[chat] = UnreadBoundaryPolicy.refresh(
-            existing: unreadBoundaries[chat],
-            liveUnreadCount: unread,
-            messages: messagesByChat[chat] ?? []
-        )
+        refreshUnreadBoundary(for: chat, liveUnreadCount: unread)
         let sendReceipt = ReadReceiptPolicy.shouldSendReceipt(
             chatJID: chat, suppressDMReceipts: suppressDMReadReceipts)
         let result = await readCommitAction.commit(
@@ -1724,6 +1981,8 @@ final class AppState: ObservableObject {
             fallbackUnreadCount: fallbackUnread,
             request: { try await client.markRead(chat: chat, sendReceipt: sendReceipt) },
             onSuccess: {
+                self.stampChatEvent(chat)
+                self.acknowledgedBoundaries.insert(chat)
                 if let index = self.chats.firstIndex(where: { $0.jid == chat }) {
                     self.chats[index].unread_count = 0
                     self.chats[index].mentioned_unread = 0
@@ -1778,10 +2037,9 @@ final class AppState: ObservableObject {
             // landed mid-filter); take the max unread per JID from both.
             var byJID = serverChats
             for c in chats { byJID[c.jid] = c }
-            pool = Array(byJID.values)
+            pool = sortedForSidebar(Array(byJID.values))
         }
-        let unread = pool.filter { $0.unread_count > 0 }
-        guard let next = unread.first(where: { $0.jid != selectedChat }) ?? unread.first else {
+        guard let next = NextUnreadPolicy.next(in: pool, after: selectedChat) else {
             showInbox()
             return
         }
@@ -1795,7 +2053,7 @@ final class AppState: ObservableObject {
     @discardableResult
     func loadOlderMessages(for chat: String) async -> Bool {
         guard let api, let list = messagesByChat[chat],
-              let oldest = list.first else { return false }
+              let oldest = list.first(where: { $0.id > 0 }) else { return false }
         // Capture before the await: a logout/sidecar restart mid-fetch must
         // not merge an old-account page into the fresh session.
         let capturedClient = runtimeClient
@@ -1829,16 +2087,20 @@ final class AppState: ObservableObject {
         let retained = trimmedTranscript(merged, for: chat)
         messagesByChat[chat] = retained
         touchTranscript(chat)
-        unreadBoundaries[chat] = UnreadBoundaryPolicy.refresh(
-            existing: unreadBoundaries[chat],
-            liveUnreadCount: readCommitAction.value(for: chat),
-            messages: retained
-        )
+        refreshUnreadBoundary(for: chat, liveUnreadCount: readCommitAction.value(for: chat))
         pageOutcome = .completed
         return retained.count > current.count
     }
 
     // MARK: sending (optimistic UI)
+
+    /// False, with a toast, while no core can take a message. The composer
+    /// asks before it clears the draft: the text went nowhere otherwise.
+    func acceptsSend() -> Bool {
+        if let client = runtimeClient, isCurrentRefreshClient(client) { return true }
+        toast = "The WhatsApp core isn't running — nothing was sent"
+        return false
+    }
 
     /// Optimistic send: the bubble appears instantly as pending, the wire
     /// round trip happens behind it, and reconciliation replaces the temp
@@ -1890,9 +2152,14 @@ final class AppState: ObservableObject {
     /// the member's own recorded name, else a readable phone form).
     func mentionLabel(for jid: String, fallback: String?) -> String {
         let named = nameFor(jid)
-        if !named.hasPrefix("+") { return named }
-        if let fallback, !fallback.isEmpty, !fallback.hasPrefix("+") { return fallback }
+        if !Self.isNumberLabel(named) { return named }
+        if let fallback, !fallback.isEmpty, !Self.isNumberLabel(fallback) { return fallback }
         return named
+    }
+
+    /// "+254…" and "•••1234" stand in for a missing name.
+    private static func isNumberLabel(_ label: String) -> Bool {
+        label.hasPrefix("+") || label.hasPrefix("•••")
     }
 
     /// Context-menu "Mention": record the target and poke the composer.
@@ -1988,13 +2255,12 @@ final class AppState: ObservableObject {
     /// Mentions still present in the draft text (user may have deleted one).
     /// Token-boundary matching: "@Ann" must not fire for the text "@Anna".
     func activeMentions(in text: String) -> [String] {
-        mentionTargets.compactMap { jid, label in
-            containsMentionToken(text, label: label) ? jid : nil
-        }
+        Self.mentioned(in: text, targets: mentionTargets)
     }
 
-    private func containsMentionToken(_ text: String, label: String) -> Bool {
-        !MentionTokenMatcher.matchedRanges(text: text, labels: [label]).isEmpty
+    private nonisolated static func mentioned(in text: String, targets: [String: String]) -> [String] {
+        MentionTokenMatcher.tokens(in: text, targets: targets).flatMap(\.jids)
+            .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
     }
 
     /// Mention tokens carry identity digits on the wire — the receiver
@@ -2011,35 +2277,45 @@ final class AppState: ObservableObject {
                                             members: [APIClient.GroupMember]) -> String {
         guard chat.hasSuffix("@g.us"), !mentioned.isEmpty else { return text }
         let lidSpace = chat.contains("-")
-        var out = text
-        for jid in mentioned {
-            guard let label = targets[jid],
+        let active = targets.filter { mentioned.contains($0.key) }
+        var out = ""
+        var cursor = text.startIndex
+        for token in MentionTokenMatcher.tokens(in: text, targets: active) {
+            guard let jid = token.jids.first,
                   let member = members.first(where: { $0.jid == jid }) else { continue }
             let digits = lidSpace
                 ? member.mentionDigits
                 : String(member.jid.prefix(while: { $0 != "@" }))
-            let token = "@\(label)"
-            if let r = out.range(of: token) {
-                let after = r.upperBound
-                let afterOK = after == out.endIndex || !MentionTokenMatcher.isWordChar(out[after])
-                if afterOK {
-                    out.replaceSubrange(r, with: "@" + digits)
-                }
-            }
+            out += text[cursor..<token.range.lowerBound]
+            out += "@" + digits
+            cursor = token.range.upperBound
         }
-        return out
+        return out + text[cursor...]
     }
 
-    private func deliver(_ text: String, in chat: String, reply: Message?) async {
+    private func composerMentionTargets(for chat: String) -> [String: String] {
+        lastOpenedChat == chat ? mentionTargets : (mentionTargetStore[chat] ?? [:])
+    }
+
+    /// The text that used these mentions is sent: the next one starts without,
+    /// unless the user has picked others meanwhile.
+    private func finishMentions(_ generation: Int, for chat: String) {
+        guard mentionGenerations.isCurrent(generation, for: chat) else { return }
+        mentionTargetStore[chat] = [:]
+        if lastOpenedChat == chat { mentionTargets.removeAll() }
+    }
+
+    /// `retryTargets`: the mention targets the failed attempt was sent with;
+    /// nil for a new message, which takes the composer's.
+    private func deliver(_ text: String, in chat: String, reply: Message?,
+                         retryTargets: [String: String]? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let client = runtimeClient, isCurrentRefreshClient(client),
               !trimmed.isEmpty else { return }
         let generation = textSendGeneration
-        let activeTargets = lastOpenedChat == chat ? mentionTargets : (mentionTargetStore[chat] ?? [:])
+        let activeTargets = retryTargets ?? composerMentionTargets(for: chat)
         let mentionGeneration = mentionGenerations.generation(for: chat)
-        let mentioned = activeTargets.compactMap { jid, label in
-            containsMentionToken(trimmed, label: label) ? jid : nil
-        }
+        let mentioned = Self.mentioned(in: trimmed, targets: activeTargets)
         let wireText = Self.wireMentionText(trimmed, chat: chat, mentioned: mentioned,
                                             targets: activeTargets,
                                             members: chatMembers[chat] ?? [])
@@ -2071,15 +2347,21 @@ final class AppState: ObservableObject {
             }
             reconcilePending(temp, with: m, in: chat)
             bumpChat(with: m)
-            if mentionGenerations.isCurrent(mentionGeneration, for: chat) {
-                mentionTargetStore[chat] = [:]
-                if lastOpenedChat == chat { mentionTargets.removeAll() }
-            }
+            if retryTargets == nil { finishMentions(mentionGeneration, for: chat) }
         } catch {
-            guard claimTextSendOperation(temp, generation: generation, client: client) else {
+            let claimed = claimTextSendOperation(temp, generation: generation, client: client)
+            // The core died under this send and its row was already kept as
+            // failed (`.markFailed`): this late error must not remove it.
+            let keptAsFailed = !claimed && textSendGeneration != generation
+                && protectedOptimisticChatsByTemp[temp.id] != nil
+            guard claimed || keptAsFailed else {
                 discardTextSend(temp)
                 return
             }
+            if !mentioned.isEmpty {
+                mentionTargetsByFailedTemp[temp.id] = activeTargets.filter { mentioned.contains($0.key) }
+            }
+            if keptAsFailed { return }
             markPendingFailed(temp, in: chat)
             toast = "Send failed: \(error.localizedDescription)"
         }
@@ -2089,7 +2371,9 @@ final class AppState: ObservableObject {
     /// with the original reply context preserved.
     func retrySend(_ m: Message) async {
         let chat = m.chat_jid
-        guard RetryOwnershipPolicy.chat(for: m) == chat, let text = m.text else { return }
+        guard RetryOwnershipPolicy.chat(for: m) == chat, let text = m.text,
+              acceptsSend() else { return }
+        let retryTargets = mentionTargetsByFailedTemp.removeValue(forKey: m.id) ?? [:]
         if var list = messagesByChat[chat] {
             activeTextOperationChatsByTemp.removeValue(forKey: m.id)
             wireTextByTemp.removeValue(forKey: m.id)
@@ -2109,7 +2393,7 @@ final class AppState: ObservableObject {
                             has_mention: false, receipt_status: nil, revoked: false,
                             forwarded: nil, edited_ts: nil, raw_kind: nil, media: nil, reactions: nil)
         }
-        await deliver(text, in: chat, reply: reply)
+        await deliver(text, in: chat, reply: reply, retryTargets: retryTargets)
     }
 
     /// Delete-for-everyone: confirmation target, then revoke + optimistic
@@ -2241,6 +2525,12 @@ final class AppState: ObservableObject {
         let reply = replyOperation.map {
             (id: $0.message.message_id, sender: $0.message.sender_jid)
         }
+        let targets = composerMentionTargets(for: chatJID)
+        let mentionGeneration = mentionGenerations.generation(for: chatJID)
+        let mentioned = Self.mentioned(in: caption, targets: targets)
+        let wireCaption = Self.wireMentionText(caption, chat: chatJID, mentioned: mentioned,
+                                               targets: targets,
+                                               members: chatMembers[chatJID] ?? [])
         let mime = Self.mime(forExtension: url.pathExtension)
         let filename = url.lastPathComponent
         guard let operationID = beginAttachmentOperation(
@@ -2287,8 +2577,9 @@ final class AppState: ObservableObject {
                 data: data,
                 mime: mime,
                 filename: filename,
-                caption: caption,
-                replyTo: reply
+                caption: wireCaption,
+                replyTo: reply,
+                mentionedJIDs: mentioned
             )
             guard acceptsAttachmentWork(
                 operationID: operationID,
@@ -2299,6 +2590,7 @@ final class AppState: ObservableObject {
             touchTranscript(chatJID)
             bumpChat(with: message)
             replyStore.completeMediaSend(replyOperation, for: chatJID)
+            if !caption.isEmpty { finishMentions(mentionGeneration, for: chatJID) }
             return true
         } catch {
             guard acceptsAttachmentWork(
@@ -2363,16 +2655,8 @@ final class AppState: ObservableObject {
         defer { mediaBusy.remove(message.id) }
         guard let captured = runtimeClient else { return }
 
-        var msg = message
-        if msg.media?.state != "downloaded" {
-            guard let fetched = try? await apiClient?.mediaDownload(rowID: message.id),
-                  fetched.media?.state == "downloaded" else { return }
-            guard isCurrentRefreshClient(captured) else { return }
-            msg = fetched
-            upsert(msg, in: msg.chat_jid)
-        }
         guard let client = apiClient,
-              let (data, _) = try? await client.mediaData(rowID: message.id) else { return }
+              let data = await mediaBytes(of: message, client: client, captured: captured) else { return }
         let decode = Task.detached(priority: .userInitiated) {
             Self.downsampledImage(data: data, maxPixel: 480)
         }
@@ -2382,9 +2666,32 @@ final class AppState: ObservableObject {
             guard isCurrentRefreshClient(captured) else { return }
             mediaImages[message.id] = decoded.image
             mediaImageBytes[message.id] = decoded.bytes
-            trimMediaImages(maxBytes: Self.mediaCacheByteBudget)
+            trimMediaImages(maxBytes: Self.mediaCacheByteBudget, keeping: message.id)
         }
     }
+
+    /// The media file of a message, fetched from WhatsApp first when this Mac
+    /// does not have it. "downloaded" can be out of date: the core evicts old
+    /// files to stay inside its cache budget.
+    private func mediaBytes(of message: Message, client: APIClient,
+                            captured: AppRuntimeClient) async -> Data? {
+        if message.media?.state == "downloaded",
+           let (data, _) = try? await client.mediaData(rowID: message.id) {
+            return data
+        }
+        guard let fetched = try? await client.mediaDownload(rowID: message.id),
+              fetched.media?.state == "downloaded",
+              isCurrentRefreshClient(captured) else { return nil }
+        // Only into a loaded transcript that still shows the row.
+        if messagesByChat[fetched.chat_jid]?.contains(where: { $0.id == fetched.id }) == true {
+            upsert(fetched, in: fetched.chat_jid)
+        }
+        return (try? await client.mediaData(rowID: message.id))?.0
+    }
+
+    /// Tells apart preview requests: only the latest may open or upgrade the
+    /// sheet, and not after the user closed it.
+    private var previewGeneration: UInt64 = 0
 
     /// Tap-to-preview: re-fetch the bytes and decode a large render off-main
     /// (the bubble's 480 px image would look soft at sheet size).
@@ -2392,16 +2699,20 @@ final class AppState: ObservableObject {
         let kind = message.media?.kind
         guard kind == "image" || kind == "sticker" else { return }
         guard let captured = runtimeClient else { return }
-        if let img = mediaImages[message.id] {
-            previewImage = (img, message) // instant, upgraded below
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        let instant = mediaImages[message.id]
+        if let instant {
+            previewImage = (instant, message) // instant, upgraded below
         }
         guard let client = apiClient,
-              let (data, _) = try? await client.mediaData(rowID: message.id) else { return }
+              let data = await mediaBytes(of: message, client: client, captured: captured) else { return }
         let decode = Task.detached(priority: .userInitiated) {
             Self.downsampledImage(data: data, maxPixel: 900)
         }
         if let decoded = await decode.value {
-            guard isCurrentRefreshClient(captured) else { return }
+            guard isCurrentRefreshClient(captured), generation == previewGeneration,
+                  instant == nil || previewImage != nil else { return }
             previewImage = (decoded.image, message)
         }
     }
@@ -2410,9 +2721,9 @@ final class AppState: ObservableObject {
     /// to ~/Downloads), write, reveal in Finder. Shared by the non-image
     /// bubble action and the image-preview Save button.
     func saveMediaToDisk(_ message: Message) async {
-        guard let client = apiClient,
+        guard let client = apiClient, let captured = runtimeClient,
               let media = message.media,
-              let (data, _) = try? await client.mediaData(rowID: message.id) else {
+              let data = await mediaBytes(of: message, client: client, captured: captured) else {
             toast = "Media fetch failed"
             return
         }
@@ -2472,10 +2783,12 @@ final class AppState: ObservableObject {
     private static let mediaCacheByteBudget = 48 << 20
     private var mediaImageBytes: [Int64: Int] = [:]
 
-    private func trimMediaImages(maxBytes: Int) {
+    /// `keeping`: the image that was just loaded. In old history its rowid is
+    /// the lowest, and evicting it right away made tapping it do nothing.
+    private func trimMediaImages(maxBytes: Int, keeping loaded: Int64) {
         var total = mediaImageBytes.values.reduce(0, +)
         guard total > maxBytes else { return }
-        for id in mediaImageBytes.keys.sorted(by: <) {
+        for id in mediaImageBytes.keys.sorted(by: <) where id != loaded {
             guard total > maxBytes else { break }
             total -= mediaImageBytes[id] ?? 0
             mediaImages.removeValue(forKey: id)
@@ -2548,6 +2861,26 @@ final class AppState: ObservableObject {
             try await api.setChatWork(jid: jid, work: work)
         } catch {
             toast = "Couldn't update work groups: \(error.localizedDescription)"
+        }
+    }
+
+    /// Mutes until `until` (nil = no end) or unmutes, on every device.
+    func setChatMuted(_ jid: String, muted: Bool, until: Date? = nil) async {
+        do {
+            guard let api else { throw CoreError.notRunning }
+            try await api.setChatMute(jid: jid, muted: muted,
+                                      until: until.map { Int64($0.timeIntervalSince1970) })
+        } catch {
+            toast = "Couldn't \(muted ? "mute" : "unmute") the chat: \(error.localizedDescription)"
+        }
+    }
+
+    func setChatPinned(_ jid: String, pinned: Bool) async {
+        do {
+            guard let api else { throw CoreError.notRunning }
+            try await api.setChatPin(jid: jid, pinned: pinned)
+        } catch {
+            toast = "Couldn't \(pinned ? "pin" : "unpin") the chat: \(error.localizedDescription)"
         }
     }
 
@@ -2690,13 +3023,11 @@ final class AppState: ObservableObject {
 
     // MARK: notification click-through
 
-    /// message_id → chat for posted notifications, consumed on click. Bounded:
-    /// only the newest 200 mappings are kept.
-    private(set) var notificationChats: [String: String] = [:]
+    /// Key of the chat JID in a notification's userInfo. It travels with the
+    /// notification: one posted before a relaunch still opens its chat.
+    nonisolated static let notificationChatKey = "chat_jid"
 
-    func openChat(fromNotification messageID: String) async {
-        guard let chat = notificationChats[messageID] else { return }
-        notificationChats.removeValue(forKey: messageID)
+    func openChat(fromNotification chat: String) async {
         sidebarTab = .chats
         if chatFilter != "all" {
             await applyFilter("all")
@@ -2969,7 +3300,7 @@ final class AppState: ObservableObject {
     }
 
     func isWorkChat(_ jid: String) -> Bool {
-        guard let c = chats.first(where: { $0.jid == jid }) else { return false }
+        guard let c = chatRecord(jid) else { return false }
         return (c.is_work ?? false) || (c.is_starred ?? false)
     }
 
@@ -2985,24 +3316,32 @@ final class AppState: ObservableObject {
         return jid
     }
 
-    private func notify(_ m: Message) {
-        if focusMode && !isWorkChat(m.chat_jid) {
+    /// The first message of a chat this app has not loaded: its name, mute
+    /// and work flags are unknown until the core's chat.updated, which
+    /// follows right behind. Post without them only if that never comes.
+    private func holdNotification(_ m: Message) {
+        heldNotifications[m.chat_jid] = m
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard let self, self.heldNotifications[m.chat_jid]?.message_id == m.message_id,
+                  let held = self.heldNotifications.removeValue(forKey: m.chat_jid) else { return }
+            self.notify(held, chat: self.chatRecord(m.chat_jid) ?? self.minimalChat(for: held))
+        }
+    }
+
+    private func notify(_ m: Message, chat: Chat) {
+        if focusMode && !((chat.is_work ?? false) || (chat.is_starred ?? false)) {
             return // Focus Mode: non-work chats stay silent
         }
-        if let c = chats.first(where: { $0.jid == m.chat_jid }), c.is_muted {
+        if chat.isMuted() {
             return // muted chats never notify, focus mode or not
         }
         let content = UNMutableNotificationContent()
-        let chatName = chats.first(where: { $0.jid == m.chat_jid })?.display_name ?? m.chat_jid
-        content.title = chatName
-        content.body = resolveBareMentionTokens(in: m.text ?? "📷 Media")
-        // Click-through: remember which conversation this notification is for.
-        notificationChats[m.message_id] = m.chat_jid
-        if notificationChats.count > 200 {
-            notificationChats.removeValue(forKey: notificationChats.keys.first ?? "")
-        }
-        let req = UNNotificationRequest(identifier: m.message_id, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
+        content.title = chat.display_name.isEmpty ? nameFor(chat.jid) : chat.display_name
+        let text = previewText(for: m)
+        content.body = text.isEmpty ? "New message" : resolveBareMentionTokens(in: text)
+        content.userInfo = [Self.notificationChatKey: m.chat_jid]
+        notificationSink(UNNotificationRequest(identifier: m.message_id, content: content, trigger: nil))
     }
 }
 

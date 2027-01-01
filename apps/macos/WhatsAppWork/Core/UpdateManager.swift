@@ -265,11 +265,9 @@ final class UpdateManager: ObservableObject {
     /// launch simply checks again.
     func installPendingUpdate() {
         guard case .ready = status, let stagedApp, let configuration else { return }
-        do {
-            try Self.swapInstall(staged: stagedApp, over: configuration.installedAppURL)
-        } catch {
-            return
-        }
+        // A failed swap leaves the installed version in place. "Restart to
+        // Update" must still reopen it — quitting for good is not a restart.
+        try? Self.swapInstall(staged: stagedApp, over: configuration.installedAppURL)
         if relaunchAfterInstall {
             Self.reopenAfterExit(configuration.installedAppURL)
         }

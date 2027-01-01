@@ -38,7 +38,8 @@ struct TranscriptView: View {
                 MessageList(chatJID: chatJID, messages: messages, nickColumn: nickColWidth,
                             unreadBoundary: state.unreadBoundaries[chatJID],
                             fontSize: fontSize, rowPadding: rowPadding,
-                            pageRenderVersion: state.selectedMessagePageRenderVersion)
+                            pageRenderVersion: state.selectedMessagePageRenderVersion,
+                            anchorRequest: state.anchorRequest)
                 Divider()
                 ComposerBar(chatJID: chatJID)
             }
@@ -228,6 +229,7 @@ private struct MessageList: View, Equatable {
     var fontSize: Double
     var rowPadding: CGFloat
     var pageRenderVersion: UInt64
+    var anchorRequest: UInt64
 
     @EnvironmentObject private var state: AppState
     @State private var loadingOlder = false
@@ -251,6 +253,7 @@ private struct MessageList: View, Equatable {
             && lhs.messages == rhs.messages && lhs.unreadBoundary == rhs.unreadBoundary
             && lhs.fontSize == rhs.fontSize && lhs.rowPadding == rhs.rowPadding
             && lhs.pageRenderVersion == rhs.pageRenderVersion
+            && lhs.anchorRequest == rhs.anchorRequest
     }
 
     /// "HH:mm" — seconds carried no scanning value and cost column width.
@@ -379,6 +382,7 @@ private struct MessageList: View, Equatable {
                 finishSelectedPageAtViewUpdateProxy()
             }
             .onChange(of: messages.count) { _, _ in resolvePendingAnchor(proxy) }
+            .onChange(of: anchorRequest) { _, _ in resolvePendingAnchor(proxy) }
             .onChange(of: pageRenderVersion) { _, _ in
                 finishSelectedPageAtViewUpdateProxy()
             }
@@ -508,6 +512,9 @@ private struct MessageList: View, Equatable {
         // Anchors from other chats are not ours to resolve (user switched
         // before it landed) — leave them untouched.
         guard let anchor = state.pendingAnchor, anchor.chatJID == chatJID else { return }
+        // Nothing loaded yet: the page in flight resolves it. Giving up here
+        // said "older than the loaded history" on every jump to a new chat.
+        guard !messages.isEmpty else { return }
         guard let m = messages.first(where: { $0.message_id == anchor.messageID }) else {
             // A page already in flight re-resolves via onChange(of: count);
             // its busy "false" is not the end of history.
@@ -1118,7 +1125,12 @@ struct ComposerBar: View {
         }
         if mentionMembers.isEmpty {
             let chat = chatJID
-            Task { mentionMembers = await state.mentionCandidates(for: chat) }
+            Task {
+                let members = await state.mentionCandidates(for: chat)
+                // A slow roster must not land in the next chat's composer.
+                guard state.selectedChat == chat else { return }
+                mentionMembers = members
+            }
         }
     }
 
@@ -1147,6 +1159,7 @@ struct ComposerBar: View {
     private func submit() async {
         guard !mediaSubmitAction.isSubmitting else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty || !attachments.isEmpty, state.acceptsSend() else { return }
         // Attachment flow: files + caption (draft) leave together.
         if !attachments.isEmpty {
             let ownerChatJID = chatJID
@@ -1184,7 +1197,6 @@ struct ComposerBar: View {
             }
             return
         }
-        guard !text.isEmpty else { return }
         draft = ""
         mentionActive = false
         if state.reply(for: chatJID) != nil {
@@ -1418,7 +1430,7 @@ struct MessageBubble: View, Equatable {
         if !reactions.isEmpty {
             let grouped = Dictionary(grouping: reactions, by: { $0.emoji })
                 .map { (emoji: $0.key, users: $0.value) }
-                .sorted { $0.users.count > $1.users.count }
+                .sorted { ($0.users.count, $1.emoji) > ($1.users.count, $0.emoji) }
             HStack(spacing: 4) {
                 ForEach(grouped, id: \.emoji) { g in
                     Button {
@@ -1482,7 +1494,7 @@ struct MessageBubble: View, Equatable {
         Group {
             // Media failures get no Retry: bytes are gone after the first
             // attempt; the row's inline line tells the user to re-attach.
-            if canRetry {
+            if canRetry && RetryOwnershipPolicy.chat(for: message) != nil {
                 Button("Retry send") { Task { await actions.retrySend(message) } }
                 Divider()
             }
@@ -1632,6 +1644,8 @@ struct MemberPanel: View {
     let chatJID: String
     @EnvironmentObject var state: AppState
     @State private var profile: APIClient.UserProfile?
+    /// Number of the latest profile request; slower ones are dropped.
+    @State private var profileLoads = 0
 
     private func label(_ m: APIClient.GroupMember) -> String {
         state.mentionLabel(for: m.jid, fallback: m.display_name)
@@ -1653,19 +1667,12 @@ struct MemberPanel: View {
             }
         }
         .onChange(of: chatJID) { _, _ in profile = nil }
-        .onChange(of: state.profileRequest) { _, req in
+        // `initial`: a nick tap with the panel hidden creates this view with
+        // the request already set — there is no change to observe.
+        .onChange(of: state.profileRequest, initial: true) { _, req in
             guard let req, req.chatJID == chatJID else { return }
             state.profileRequest = nil // consume
-            Task { @MainActor in
-                var p = try? await state.apiClient?.profile(jid: req.jid, group: chatJID)
-            if p == nil {
-                let name = state.nameFor(req.jid)
-                p = APIClient.UserProfile(jid: req.jid, lid: nil, full_name: name,
-                                          push_name: nil, business_name: nil,
-                                          role: nil, picture_url: nil)
-            }
-                profile = p
-            }
+            loadProfile(req.jid, role: nil)
         }
     }
 
@@ -1681,17 +1688,22 @@ struct MemberPanel: View {
         }
     }
 
-    private func openProfile(_ m: APIClient.GroupMember) {
+    private func loadProfile(_ jid: String, role: String?) {
+        let chat = chatJID
+        profileLoads += 1
+        let load = profileLoads
         Task { @MainActor in
-            var p = try? await state.apiClient?.profile(jid: m.jid, group: chatJID)
+            var p = try? await state.apiClient?.profile(jid: jid, group: chat)
             if p == nil {
                 // Network/profile fetch failed: fall back to what we know
                 // locally so the panel still opens instead of doing nothing.
-                let name = state.nameFor(m.jid)
-                p = APIClient.UserProfile(jid: m.jid, lid: nil, full_name: name,
+                let name = state.nameFor(jid)
+                p = APIClient.UserProfile(jid: jid, lid: nil, full_name: name,
                                           push_name: nil, business_name: nil,
-                                          role: m.role, picture_url: nil)
+                                          role: role, picture_url: nil)
             }
+            // Another chat or another member was picked meanwhile.
+            guard state.selectedChat == chat, load == profileLoads else { return }
             profile = p
         }
     }
@@ -1733,7 +1745,7 @@ struct MemberPanel: View {
         .buttonStyle(.plain)
         .help("Click to mention · right-click for profile")
         .contextMenu {
-            Button("View Profile") { openProfile(m) }
+            Button("View Profile") { loadProfile(m.jid, role: m.role) }
             Button("Mention @\(label(m))") {
                 let name = label(m)
                 mentionActions.fromMemberContextMenu(

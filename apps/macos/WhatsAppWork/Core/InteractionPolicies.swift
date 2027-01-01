@@ -21,6 +21,16 @@ enum ChatOpenSource: CaseIterable {
     var acknowledgesRead: Bool { self != .keyboardSelection }
 }
 
+/// ⌘J walks the unread chats in sidebar order and wraps around. Opening one
+/// this way does not mark it read, so "the first unread chat that isn't
+/// open" bounced between the top two and never reached a third.
+enum NextUnreadPolicy {
+    static func next(in chats: [Chat], after selected: String?) -> Chat? {
+        let start = chats.firstIndex { $0.jid == selected }.map { $0 + 1 } ?? 0
+        return (chats[start...] + chats[..<start]).first { $0.unread_count > 0 }
+    }
+}
+
 /// DM read-receipt suppression is a privacy setting; group chats always
 /// send (their receipts are invisible to senders anyway).
 enum ReadReceiptPolicy {
@@ -275,8 +285,14 @@ enum UnreadBoundaryPolicy {
         liveUnreadCount: Int?,
         messages: [Message]
     ) -> UnreadBoundary? {
-        let count = existing?.count ?? liveUnreadCount ?? 0
+        // More can arrive while the chat is open but not acknowledged yet.
+        let count = max(existing?.count ?? 0, liveUnreadCount ?? 0)
         guard count > 0 else { return existing }
+        // A resolved row stays the first unread one. Counting back from the
+        // end again would move the divider down with every new message.
+        if let rowID = existing?.rowID, messages.contains(where: { $0.id == rowID }) {
+            return .init(rowID: rowID, count: count)
+        }
         return resolve(unreadCount: count, messages: messages)
     }
 }
@@ -672,7 +688,7 @@ final class ComposerMediaSubmitAction: ObservableObject {
 @MainActor
 struct ResponderActionDispatcher {
     enum Action {
-        case cut, copy, paste, pasteAndMatchStyle
+        case cut, copy, paste, pasteAndMatchStyle, selectAll
 
         var selector: Selector {
             switch self {
@@ -680,6 +696,7 @@ struct ResponderActionDispatcher {
             case .copy: Selector(("copy:"))
             case .paste: Selector(("paste:"))
             case .pasteAndMatchStyle: Selector(("pasteAsPlainText:"))
+            case .selectAll: Selector(("selectAll:"))
             }
         }
     }

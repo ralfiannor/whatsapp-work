@@ -64,6 +64,9 @@ type EventReceipt struct {
 type EventConnState struct {
 	State  ConnState
 	Reason string
+	// Notice tells the user why WhatsApp refuses this account or version;
+	// empty for ordinary connection trouble.
+	Notice string
 }
 
 // EventQR reports a fresh QR code during linking.
@@ -112,6 +115,12 @@ type EventHistoryBatch struct {
 	Items []Incoming
 }
 
+// EventChatSettings reports mute/pin state: one chat when it changed on
+// another device, or the whole stored set after connect and history sync.
+type EventChatSettings struct {
+	Settings []ChatSettings
+}
+
 func (EventMessage) rawEvent()      {}
 func (EventReceipt) rawEvent()      {}
 func (EventConnState) rawEvent()    {}
@@ -122,3 +131,4 @@ func (EventChatUpsert) rawEvent()   {}
 func (EventPairSuccess) rawEvent()  {}
 func (EventReaction) rawEvent()     {}
 func (EventHistoryBatch) rawEvent() {}
+func (EventChatSettings) rawEvent() {}

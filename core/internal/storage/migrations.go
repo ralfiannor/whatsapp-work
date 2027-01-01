@@ -28,6 +28,7 @@ var migrations = []struct {
 	{15, "pending-state index for the inbox query; drop superseded inbox indexes", migrationV15},
 	{16, "drop pending rows of chatter in groups not marked work", migrationV16},
 	{17, "partial index over the rows still carrying an @lid sender", migrationV17},
+	{18, "mute deadline and pinned-chat index", migrationV18},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -515,4 +516,15 @@ WHERE done = 0 AND starred = 0
 const migrationV17 = `
 CREATE INDEX IF NOT EXISTS idx_messages_lid_sender
 	ON messages(sender_jid, chat_jid, message_id) WHERE substr(sender_jid, -4) = '@lid';
+`
+
+// migrationV18: mutes carry a deadline ("8 hours", "1 week"), which the
+// never-written is_muted flag cannot hold. muted_until replaces it (0 = not
+// muted); the old column stays so a downgraded build can still read chats.
+// The partial index serves the pinned rows the first /chats page always
+// includes — at most a handful, wherever they sit in recency order.
+const migrationV18 = `
+ALTER TABLE chats ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_chats_pinned
+	ON chats(last_message_ts DESC, jid DESC) WHERE is_pinned = 1;
 `

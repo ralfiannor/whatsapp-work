@@ -181,7 +181,7 @@ func (s *Store) Wipe(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, table := range []string{
-		"reactions", "media", "local_message_state", "messages",
+		"reactions", "media", "local_message_state", "messages", "messages_fts",
 		"group_participants", "chats", "contacts", "accounts", "app_settings",
 	} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table); err != nil {

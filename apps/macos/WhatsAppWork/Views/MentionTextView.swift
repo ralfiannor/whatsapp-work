@@ -24,6 +24,34 @@ enum MentionTokenMatcher {
         return out
     }
 
+    struct Token {
+        let range: Range<String.Index>
+        /// Who the token names. More than one only when several picked
+        /// people share the label and the text has fewer tokens than people.
+        let jids: [String]
+    }
+
+    /// The mention tokens of a draft in text order, longest label first: in
+    /// "@Ann Lee" the picked "Ann" is not mentioned as well.
+    static func tokens(in text: String, targets: [String: String]) -> [Token] {
+        var jidsByLabel: [String: [String]] = [:]
+        for (jid, label) in targets { jidsByLabel[label, default: []].append(jid) }
+        var out: [Token] = []
+        for label in jidsByLabel.keys.sorted(by: { ($0.count, $0) > ($1.count, $1) }) {
+            let jids = (jidsByLabel[label] ?? []).sorted()
+            let ranges = matchedRanges(text: text, labels: [label]).filter { range in
+                !out.contains { $0.range.overlaps(range) }
+            }
+            for (index, range) in ranges.enumerated() {
+                let isLast = index == ranges.count - 1
+                out.append(Token(range: range, jids: index >= jids.count
+                    ? [jids[jids.count - 1]]
+                    : (isLast ? Array(jids[index...]) : [jids[index]])))
+            }
+        }
+        return out.sorted { $0.range.lowerBound < $1.range.lowerBound }
+    }
+
     static func isWordChar(_ c: Character) -> Bool {
         c.isLetter || c.isNumber || c == "_"
     }
@@ -110,9 +138,17 @@ struct MentionTextView: NSViewRepresentable {
         guard let tv = scroll.documentView as? ComposerTextView else { return }
         if !context.coordinator.isEditing, tv.string != text {
             tv.string = text
+            // The undo steps describe the replaced text (a sent message,
+            // another chat's draft); replaying them on this one edits
+            // ranges that no longer exist.
+            context.coordinator.undo.removeAllActions()
         }
-        tv.font = font
-        Self.recolor(tv, labels: resolvedLabels, font: font)
+        // An input method is composing: rewriting attributes would erase
+        // its underline and selection.
+        if !tv.hasMarkedText() {
+            tv.font = font
+            Self.recolor(tv, labels: resolvedLabels, font: font)
+        }
         if context.coordinator.lastFocusRequest != focusRequest {
             context.coordinator.lastFocusRequest = focusRequest
             if let window = tv.window {
@@ -143,8 +179,13 @@ struct MentionTextView: NSViewRepresentable {
         var isEditing = false
         var lastFocusRequest = 0
         weak var textView: NSTextView?
+        /// The composer's own: the window's is shared with other fields and
+        /// cannot be cleared from here.
+        let undo = UndoManager()
 
         init(_ parent: MentionTextView) { self.parent = parent }
+
+        func undoManager(for view: NSTextView) -> UndoManager? { undo }
 
         func textDidChange(_ notification: Notification) {
             guard let tv = notification.object as? NSTextView else { return }

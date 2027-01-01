@@ -61,7 +61,8 @@ Verified against the whatsmeow source in the module cache (see `core/go.mod` for
 4. **IPC before Unix sockets.** As instructed: don't prematurely optimize. HTTP+WS on 127.0.0.1 with
    a bearer token; UDS migration is a contained change in `ipc` + Swift transport later.
 5. **Logout wipes local data.** Simplest correct privacy default for v0.1 (session deleted, app DB
-   cleared); refine to "keep history" opt-in later.
+   cleared); refine to "keep history" opt-in later. Linking a different account wipes the previous
+   account's data too; linking the same one again keeps it.
 6. **Unread counts derived locally** (see R8) rather than trusting any server-side count.
 
 ---
@@ -177,8 +178,8 @@ Spawn (Swift) → Handshake → Serve → Shutdown:
    restart with backoff.
 3. **Single instance.** Core takes `flock` on `<data-dir>/core.lock`; second instance exits with
    code 2. Swift treats exit 2 as "stale core running": offer kill or surface error.
-4. **Crash recovery (Swift).** `terminationHandler` → restart backoff 1s, 2s, 5s, 10s, cap 60s;
-   reset after 5 min stable. UI shows "core restarting" state, keeps last-known data, refetches
+4. **Crash recovery (Swift).** `terminationHandler` → restart backoff 1s, 2s, 4s, 8s, …, cap 60s;
+   reset after 5 min stable or by a restart the user asked for (READY alone does not reset it). UI shows "core restarting" state, keeps last-known data, refetches
    `/chats` after reconnect.
 5. **Shutdown.** App quit ⇒ Swift sends SIGTERM, waits ≤2 s, SIGKILL. Core on SIGTERM: close WS,
    stop HTTP, disconnect WhatsApp, close DBs, exit 0.

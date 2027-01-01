@@ -47,14 +47,15 @@ final class CoreEventDecodeTests: XCTestCase {
             unread_count: 2,
             mentioned_unread: 1,
             is_pinned: true,
-            is_muted: false,
+            is_muted: true,
+            muted_until: 1_900_000_000,
             is_starred: true,
             is_work: false,
             lid: "123@lid"
         )
 
         let messageJSON = #"{"id":42,"message_id":"wamid-42","chat_jid":"chat@g.us","sender_jid":"sender@s.whatsapp.net","from_me":false,"timestamp":1700000000,"kind":"image","text":"hello","reply_to_id":"wamid-41","reply_to_sender":"quoted@s.whatsapp.net","quoted_text":"quoted","has_mention":true,"mentioned_jids":["self@s.whatsapp.net"],"receipt_status":"read","revoked":false,"forwarded":true,"edited_ts":1700000001,"starred":true,"done":false,"raw_kind":"imageMessage","media":{"id":"media-42","kind":"image","mime":"image/jpeg","size":1024,"filename":"photo.jpg","state":"downloaded","local_path":"/tmp/photo.jpg"},"reactions":[{"reactor_jid":"reactor@s.whatsapp.net","emoji":"👍"}]}"#
-        let chatJSON = #"{"jid":"chat@g.us","kind":"group","display_name":"Project","last_message_id":"wamid-42","last_message_ts":1700000000,"last_preview":"hello","unread_count":2,"mentioned_unread":1,"is_pinned":true,"is_muted":false,"is_archived":false,"is_starred":true,"is_work":false,"lid":"123@lid"}"#
+        let chatJSON = #"{"jid":"chat@g.us","kind":"group","display_name":"Project","last_message_id":"wamid-42","last_message_ts":1700000000,"last_preview":"hello","unread_count":2,"mentioned_unread":1,"is_pinned":true,"is_muted":true,"muted_until":1900000000,"is_archived":false,"is_starred":true,"is_work":false,"lid":"123@lid"}"#
         let mediaJSON = #"{"id":"media-42","kind":"image","mime":"image/jpeg","size":1024,"filename":"photo.jpg","state":"downloaded","local_path":"/tmp/photo.jpg"}"#
         let cases: [(label: String, frame: String, expected: CoreEvent)] = [
             ("connection.changed", #"{"type":"connection.changed","seq":1,"data":{"state":"connected","reason":"wake"}}"#,
@@ -71,6 +72,9 @@ final class CoreEventDecodeTests: XCTestCase {
              .chatUpdated(chat)),
             ("chat.removed", #"{"type":"chat.removed","seq":7,"data":{"jid":"stale@lid"}}"#,
              .chatRemoved("stale@lid")),
+            ("chat.removed (folded)",
+             #"{"type":"chat.removed","data":{"jid":"999000111222333@lid","merged_into":"254700000001@s.whatsapp.net"}}"#,
+             .chatRemoved("999000111222333@lid", mergedInto: "254700000001@s.whatsapp.net")),
             ("contacts.updated", #"{"type":"contacts.updated","seq":8,"data":{"changed":7}}"#,
              .contactsUpdated(changed: 7)),
             ("inbox.changed", #"{"type":"inbox.changed","seq":9,"data":{"reason":"message.done"}}"#,

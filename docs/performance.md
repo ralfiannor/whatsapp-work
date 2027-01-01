@@ -831,3 +831,46 @@ block contexts gain ~540 per hour (~0.1 MB/h). This run cannot explain the
 v0.3.0 install's 114 MB after 15 h, which was measured on the old
 per-event re-render code. A 15 h run of this build is still open.
 
+## Ingest, re-sync and event bursts — 2026-12-31
+
+Machine: Linux, 4 cores, Go 1.26.12. No Mac was available, so these are core
+benchmarks and unit-level counts; the effect on SwiftUI rendering is not
+measured. `BenchmarkIngest*` uses 6,000 LID↔phone pairs and 950 chats, close
+to the live account above. Each figure is the range of repeated runs.
+
+| Benchmark | Before | After |
+|---|---:|---:|
+| `IngestLive`, one received message | 1.37–1.39 ms, 338 KB | 0.73–0.75 ms, 10 KB |
+| `IngestReaction` | 0.82–0.84 ms | 0.59–0.61 ms |
+| `IngestPushName` | 0.77–0.80 ms, 331 KB | 0.12 ms, 3.2 KB |
+| `InsertMessagesBatch`, 500 new rows | 99.2 ms | 53.2–54.1 ms |
+| `InsertMessagesRedeliver`, 500 known rows | 150.2 ms | 17.4–18.4 ms |
+| `ConvertHistory`, 500 LID chats × 10 messages | 2,000–2,100 ms | 13.6–14.3 ms |
+| `Inbox`, 50k rows | 24.7–25.4 ms | 8.3–8.4 ms |
+
+- **LID lookups.** The phone→LID direction was rebuilt from the whole table
+  for every message and name. The adapter now caches both directions
+  (`ResolvePhones` beside `ResolveLIDs`); callers share the maps read-only.
+- **History.** `Normalize` scanned the LID table for our own LIDs on every
+  message, ~0.4 ms each. History resolves them once per payload.
+- **Re-delivered messages.** Every login delivers the full history again.
+  A row is now compared first and written only when it differs, so an
+  unchanged re-sync no longer rewrites messages, media or the search index
+  (`TestUnchangedRedeliveryWritesNothing`). Batches reuse their prepared
+  statements.
+- **Inbox.** The query groups the pending items first and reads names and
+  text for the newest item of each chat only. `EXPLAIN QUERY PLAN` still
+  drives from `idx_local_state_pending`
+  (`TestHotQueriesUseIndexes`).
+- **Names pass.** `chat.updated` was sent for every chat titled with a phone
+  number, changed or not. With 950 chats, a third of them like that, a pass
+  now sends 1 event instead of 318 and takes 17 ms instead of 41.
+
+**Event bursts in the app.** One received message is two events
+(`message.received`, `chat.updated`), and each was its own main-actor turn
+with its own chat sort, Dock badge write and view update. `EventBatcher`
+applies events that arrive together in one turn: 16 ms after the first, then
+at most four times per second while a burst lasts. A backlog of 600 events
+(300 messages in 40 chats, 950 chats loaded) is one turn instead of 600, and
+0.10 s instead of 0.48 s of model work
+(`testMessageBacklogIsAppliedInFewTurns`, debug build, no views attached).

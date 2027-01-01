@@ -16,10 +16,19 @@ struct Chat: Codable, Identifiable, Equatable {
     var mentioned_unread: Int
     var is_pinned: Bool
     let is_muted: Bool
+    /// Mute deadline in unix seconds (absent = not muted, or an older core).
+    var muted_until: Int64?
     var is_starred: Bool?
     var is_work: Bool?
     /// Peer's @lid twin (direct chats); stamped server-side from the lid map.
     var lid: String?
+
+    /// `is_muted` is a snapshot from when the core sent the row. A timed mute
+    /// ends without any event, so the deadline decides whenever it is known.
+    func isMuted(at now: Date = Date()) -> Bool {
+        guard let muted_until else { return is_muted }
+        return TimeInterval(muted_until) > now.timeIntervalSince1970
+    }
 }
 
 struct MessageMedia: Codable, Equatable {
@@ -127,6 +136,7 @@ struct MessagesResponse: Codable { let messages: [Message]; let next_cursor: Str
 
 struct SessionInfo: Codable {
     let state: String
+    var notice: String?
     var account: String?
     var qr: QRInfo?
     var sync: SyncInfo?
@@ -165,25 +175,25 @@ struct APIError: Codable {
 // MARK: - Events
 
 enum CoreEvent: Equatable {
-    case connectionChanged(state: String, reason: String?)
+    case connectionChanged(state: String, reason: String?, notice: String? = nil)
     case qr(code: String, expires: Int64)
     case syncProgress(stage: String, progress: Double)
     case messageReceived(Message)
     case messageUpdated(Message)
     case chatUpdated(Chat)
-    case chatRemoved(String)
+    case chatRemoved(String, mergedInto: String? = nil)
     case contactsUpdated(changed: Int?)
     case inboxChanged(reason: String?)
     case reaction(rowid: Int64, emoji: String)
     case mediaUpdated(rowid: Int64, chat: String, media: MessageMedia)
     case ping
 
-    private struct ConnPayload: Decodable { let state: String; var reason: String? }
+    private struct ConnPayload: Decodable { let state: String; var reason: String?; var notice: String? }
     private struct QRPayload: Decodable { let code: String; let expires_ts: Int64 }
     private struct SyncPayload: Decodable { let stage: String; let progress: Double }
     private struct MsgPayload: Decodable { let message: Message }
     private struct ChatPayload: Decodable { let chat: Chat }
-    private struct RemovedPayload: Decodable { let jid: String }
+    private struct RemovedPayload: Decodable { let jid: String; var merged_into: String? }
 
     /// The old dictionary cast treated a missing, null, or non-object `data`
     /// value as `{}`. Keep that behavior for payloads containing only optional
@@ -234,7 +244,7 @@ enum CoreEvent: Equatable {
             switch type {
             case "connection.changed":
                 let value = try container.decode(ConnPayload.self, forKey: .data)
-                event = .connectionChanged(state: value.state, reason: value.reason)
+                event = .connectionChanged(state: value.state, reason: value.reason, notice: value.notice)
             case "session.qr":
                 let value = try container.decode(QRPayload.self, forKey: .data)
                 event = .qr(code: value.code, expires: value.expires_ts)
@@ -248,7 +258,8 @@ enum CoreEvent: Equatable {
             case "chat.updated":
                 event = .chatUpdated(try container.decode(ChatPayload.self, forKey: .data).chat)
             case "chat.removed":
-                event = .chatRemoved(try container.decode(RemovedPayload.self, forKey: .data).jid)
+                let value = try container.decode(RemovedPayload.self, forKey: .data)
+                event = .chatRemoved(value.jid, mergedInto: value.merged_into)
             case "contacts.updated":
                 let value = try container.decodeIfPresent(ContactsUpdatedPayload.self, forKey: .data)
                 event = .contactsUpdated(changed: value?.changed)
@@ -443,6 +454,13 @@ actor APIClient {
     private let base: URL
     private let token: String
     private let session: URLSession
+    /// For calls the core answers only after WhatsApp did (send, media,
+    /// logout). Giving up on those at the usual 15 s reported a message as
+    /// failed while it was still going out — and Retry then sent it twice.
+    private let slowSession: URLSession
+    /// Above the core's own limit for these calls (10 min), so the core's
+    /// answer always arrives first.
+    private static let slowTimeout: TimeInterval = 11 * 60
     private var wsPump: WebSocketEventPump?
     private var wsOperationGeneration: UInt64 = 0
     private let webSocketTaskFactory: (URLRequest) -> any WebSocketEventTask
@@ -454,6 +472,7 @@ actor APIClient {
         cfg.timeoutIntervalForRequest = 15
         let session = URLSession(configuration: cfg)
         self.session = session
+        self.slowSession = Self.makeSlowSession(from: cfg)
         self.webSocketTaskFactory = { request in
             URLSessionWebSocketEventTask(task: session.webSocketTask(with: request))
         }
@@ -466,6 +485,7 @@ actor APIClient {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         self.session = URLSession(configuration: cfg)
+        self.slowSession = Self.makeSlowSession(from: cfg)
         self.webSocketTaskFactory = webSocketTaskFactory
     }
 
@@ -480,9 +500,17 @@ actor APIClient {
         cfg.timeoutIntervalForRequest = 15
         let session = URLSession(configuration: cfg)
         self.session = session
+        self.slowSession = Self.makeSlowSession(from: cfg)
         self.webSocketTaskFactory = { request in
             URLSessionWebSocketEventTask(task: session.webSocketTask(with: request))
         }
+    }
+
+    /// URLSession copies its configuration, so changing `cfg` afterwards
+    /// does not touch the session already made from it.
+    private static func makeSlowSession(from cfg: URLSessionConfiguration) -> URLSession {
+        cfg.timeoutIntervalForRequest = slowTimeout
+        return URLSession(configuration: cfg)
     }
 
     // MARK: REST
@@ -498,13 +526,23 @@ actor APIClient {
         comps.port = base.port
         comps.path = "/" + path
         comps.queryItems = query.isEmpty ? nil : query
+        comps.percentEncodedQuery = comps.percentEncodedQuery.map(Self.strictQuery)
         if let u = comps.url {
             return u
         }
         return base.appendingPathComponent(path) // unreachable fallback
     }
 
-    private func request(_ method: String, _ path: String, body: Data? = nil) async throws -> Data {
+    /// URLComponents leaves "+" and ";" bare (RFC 3986 allows both), but the
+    /// core parses queries as form data: "+" reads as a space and a bare ";"
+    /// drops the whole parameter. A caption "C++; done" arrived empty.
+    static func strictQuery(_ encoded: String) -> String {
+        encoded.replacingOccurrences(of: "+", with: "%2B")
+            .replacingOccurrences(of: ";", with: "%3B")
+    }
+
+    private func request(_ method: String, _ path: String, body: Data? = nil,
+                         slow: Bool = false) async throws -> Data {
         // Absolute URLs (from url()) pass through; bare paths join the base.
         let target: URL
         if path.hasPrefix("http://"), let abs = URL(string: path) {
@@ -519,7 +557,12 @@ actor APIClient {
             req.httpBody = body
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await (slow ? slowSession : session).data(for: req)
+        return try Self.checked(data, resp)
+    }
+
+    /// The body of a 2xx answer, or the core's error envelope as an error.
+    private static func checked(_ data: Data, _ resp: URLResponse) throws -> Data {
         guard let http = resp as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -546,7 +589,7 @@ actor APIClient {
     }
 
     func logout() async throws {
-        _ = try await request("POST", "session/logout")
+        _ = try await request("POST", "session/logout", slow: true)
     }
 
     func chats(limit: Int = 50, cursor: String? = nil, filter: String = "all") async throws -> ChatsResponse {
@@ -575,7 +618,7 @@ actor APIClient {
         let body = Body(chat_jid: chat, text: text,
                         reply_to: replyTo.map { .init(id: $0.id, sender: $0.sender) },
                         mentioned_jids: mentionedJids.isEmpty ? nil : mentionedJids)
-        return try JSONDecoder().decode(Message.self, from: try await request("POST", "messages", body: try JSONEncoder().encode(body)))
+        return try JSONDecoder().decode(Message.self, from: try await request("POST", "messages", body: try JSONEncoder().encode(body), slow: true))
     }
 
     struct GroupMember: Codable, Identifiable, Equatable {
@@ -619,24 +662,23 @@ actor APIClient {
 
     /// Raw-bytes media upload: body = file bytes, Content-Type = mime.
     func sendMedia(chat: String, data: Data, mime: String, filename: String,
-                   caption: String, replyTo: (id: String, sender: String)? = nil) async throws -> Message {
+                   caption: String, replyTo: (id: String, sender: String)? = nil,
+                   mentionedJIDs: [String] = []) async throws -> Message {
         var q = [URLQueryItem(name: "caption", value: caption),
                  URLQueryItem(name: "filename", value: filename)]
         if let replyTo {
             q.append(URLQueryItem(name: "reply_id", value: replyTo.id))
             q.append(URLQueryItem(name: "reply_sender", value: replyTo.sender))
         }
+        q += mentionedJIDs.map { URLQueryItem(name: "mention", value: $0) }
         let u = url("chats/\(chat)/media", q)
         var req = URLRequest(url: u)
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue(mime, forHTTPHeaderField: "Content-Type")
         req.httpBody = data
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw CoreAPIError.server("send_media", String(data: data, encoding: .utf8) ?? "")
-        }
-        return try JSONDecoder().decode(Message.self, from: data)
+        let (answer, resp) = try await slowSession.data(for: req)
+        return try JSONDecoder().decode(Message.self, from: try Self.checked(answer, resp))
     }
 
     func markRead(chat: String, sendReceipt: Bool = true) async throws {
@@ -698,6 +740,19 @@ actor APIClient {
         _ = try await request("POST", "chats/\(jid)/work", body: try JSONEncoder().encode(B(work: work)))
     }
 
+    /// Mute and pin sync to the phone and every linked device.
+    /// `until` is an absolute unix timestamp; nil mutes with no end.
+    func setChatMute(jid: String, muted: Bool, until: Int64? = nil) async throws {
+        struct B: Codable { let muted: Bool; let until: Int64? }
+        _ = try await request("POST", "chats/\(jid)/mute",
+                              body: try JSONEncoder().encode(B(muted: muted, until: until)))
+    }
+
+    func setChatPin(jid: String, pinned: Bool) async throws {
+        struct B: Codable { let pinned: Bool }
+        _ = try await request("POST", "chats/\(jid)/pin", body: try JSONEncoder().encode(B(pinned: pinned)))
+    }
+
     /// Conversation-level bulk actions: one Done clears every pending inbox
     /// item of the chat; the snooze deadline also holds future messages.
     func setChatDone(jid: String, done: Bool) async throws {
@@ -718,7 +773,7 @@ actor APIClient {
 
     func mediaDownload(rowID: Int64) async throws -> Message {
         struct Resp: Codable { let message: Message }
-        return try JSONDecoder().decode(Resp.self, from: try await request("POST", "media/\(rowID)/download")).message
+        return try JSONDecoder().decode(Resp.self, from: try await request("POST", "media/\(rowID)/download", slow: true)).message
     }
 
     /// Fetches media bytes with auth (AsyncImage can't send headers on loopback).

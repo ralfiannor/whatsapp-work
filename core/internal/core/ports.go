@@ -25,13 +25,18 @@ type WAClient interface {
 	SendText(ctx context.Context, chatJID, text string, reply *ReplyRef, mentioned []string) (SendAck, error)
 	// SendMedia uploads attachment bytes to WhatsApp and sends the message;
 	// the returned MediaMeta carries re-download material for persistence.
-	SendMedia(ctx context.Context, chatJID string, data []byte, mime, filename, caption string, reply *ReplyRef) (SendAck, *MediaMeta, error)
+	SendMedia(ctx context.Context, chatJID string, data []byte, mime, filename, caption string, reply *ReplyRef, mentioned []string) (SendAck, *MediaMeta, error)
 	React(ctx context.Context, chatJID string, target MessageRef, emoji string) error
 	// MarkRead sends read receipts for messages of one sender in one chat.
 	MarkRead(ctx context.Context, chatJID, senderJID string, messageIDs []string) error
 	// RevokeMessage deletes the caller's own message for everyone
 	// ("delete for everyone"); messageID is the WhatsApp stanza id.
 	RevokeMessage(ctx context.Context, chatJID, messageID string) error
+	// SetChatMute mutes a chat until a unix deadline (MutedForever = no end,
+	// 0 = unmute) on every device of the account.
+	SetChatMute(ctx context.Context, chatJID string, until int64) error
+	// SetChatPinned pins or unpins a chat on every device of the account.
+	SetChatPinned(ctx context.Context, chatJID string, pinned bool) error
 	Events() <-chan RawEvent
 	GroupMembers(ctx context.Context, groupJID string) ([]GroupMember, error)
 	// ProfilePicture returns the user's profile-photo CDN URL ("" when the
@@ -42,6 +47,9 @@ type WAClient interface {
 	// ResolveLIDs returns lid→phone-number JID mappings learned by whatsmeow
 	// (LID migration: many chats/messages arrive with @lid senders).
 	ResolveLIDs(ctx context.Context) map[string]string
+	// ResolvePhones is the reverse of ResolveLIDs: phone-number JID → lid.
+	// Both maps are shared; callers must not write to them.
+	ResolvePhones(ctx context.Context) map[string]string
 	// UserNames batch-queries the usync directory for display names
 	// (verified/business names — push names are NOT carried there). This is
 	// the only name source for business senders, who usually withhold their

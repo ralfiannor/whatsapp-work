@@ -13,6 +13,14 @@ import (
 type Event struct {
 	Type string
 	Data any
+	// Seq numbers the events meant for one subscriber, dropped ones
+	// included: a jump tells the receiver it missed something. Set by Emit.
+	Seq uint64
+}
+
+type subscriber struct {
+	ch  chan Event
+	seq uint64
 }
 
 // Dispatcher fans events out to subscribers.
@@ -21,14 +29,14 @@ type Event struct {
 // event dropped (and counted). Events are hints — SQLite via REST is the
 // source of truth — so dropping under backpressure is safe.
 type Dispatcher struct {
-	mu      sync.RWMutex
-	subs    map[uint64]chan Event
+	mu      sync.Mutex
+	subs    map[uint64]*subscriber
 	nextID  uint64
 	dropped atomic.Uint64
 }
 
 func NewDispatcher() *Dispatcher {
-	return &Dispatcher{subs: make(map[uint64]chan Event)}
+	return &Dispatcher{subs: make(map[uint64]*subscriber)}
 }
 
 // Subscribe registers a buffered channel. Cancel with Unsubscribe.
@@ -41,7 +49,7 @@ func (d *Dispatcher) Subscribe(buffer int) (id uint64, ch <-chan Event) {
 	d.nextID++
 	id = d.nextID
 	chBuf := make(chan Event, buffer)
-	d.subs[id] = chBuf
+	d.subs[id] = &subscriber{ch: chBuf}
 	return id, chBuf
 }
 
@@ -49,19 +57,21 @@ func (d *Dispatcher) Subscribe(buffer int) (id uint64, ch <-chan Event) {
 func (d *Dispatcher) Unsubscribe(id uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if ch, ok := d.subs[id]; ok {
+	if sub, ok := d.subs[id]; ok {
 		delete(d.subs, id)
-		close(ch)
+		close(sub.ch)
 	}
 }
 
 // Emit delivers ev to every current subscriber without blocking.
 func (d *Dispatcher) Emit(ev Event) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	for _, ch := range d.subs {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, sub := range d.subs {
+		sub.seq++
+		ev.Seq = sub.seq
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
 			d.dropped.Add(1)
 		}

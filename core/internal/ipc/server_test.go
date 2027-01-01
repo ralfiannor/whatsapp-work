@@ -51,6 +51,12 @@ func (f *fakeWA) React(ctx context.Context, chat string, target core.MessageRef,
 func (f *fakeWA) RevokeMessage(ctx context.Context, chat, id string) error {
 	return nil
 }
+func (f *fakeWA) SetChatMute(ctx context.Context, chat string, until int64) error {
+	return nil
+}
+func (f *fakeWA) SetChatPinned(ctx context.Context, chat string, pinned bool) error {
+	return nil
+}
 func (f *fakeWA) ProfilePicture(ctx context.Context, jid string) (string, error) {
 	return "", nil // no picture in tests
 }
@@ -61,7 +67,8 @@ func (f *fakeWA) GroupMembers(ctx context.Context, g string) ([]core.GroupMember
 func (f *fakeWA) GroupInfoName(ctx context.Context, g string) (string, error) {
 	return "", nil
 }
-func (f *fakeWA) ResolveLIDs(ctx context.Context) map[string]string { return nil }
+func (f *fakeWA) ResolveLIDs(ctx context.Context) map[string]string   { return nil }
+func (f *fakeWA) ResolvePhones(ctx context.Context) map[string]string { return nil }
 func (f *fakeWA) UserNames(ctx context.Context, jids []string) (map[string]string, error) {
 	return map[string]string{}, nil
 }
@@ -69,11 +76,12 @@ func (f *fakeWA) SendText(ctx context.Context, chat, text string, reply *core.Re
 	return core.SendAck{MessageID: "SRV" + text, Timestamp: 1700000999}, nil
 }
 
-func (f *fakeWA) SendMedia(ctx context.Context, chatJID string, data []byte, mime, filename, caption string, reply *core.ReplyRef) (core.SendAck, *core.MediaMeta, error) {
+func (f *fakeWA) SendMedia(ctx context.Context, chatJID string, data []byte, mime, filename, caption string, reply *core.ReplyRef, mentioned []string) (core.SendAck, *core.MediaMeta, error) {
 	return core.SendAck{MessageID: "m1", Timestamp: 1700000000},
 		&core.MediaMeta{Kind: "image", MIME: mime, Size: int64(len(data))}, nil
 }
 func (f *fakeWA) StartQRLogin(ctx context.Context) error {
+	f.evCh <- core.EventConnState{State: core.StateLinking}
 	f.evCh <- core.EventQR{Code: "2@QR", ExpiresTS: 999}
 	return nil
 }

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ralfiannor/whatsapp-work/internal/core"
 	"github.com/ralfiannor/whatsapp-work/internal/storage"
@@ -39,6 +40,11 @@ type UpdateFunc func(messageRowID int64, chatJID string, md core.MediaMeta)
 // lives in core so the whatsapp transport-level bound (streaming) and this
 // post-download re-check cannot drift apart.
 const maxMediaBytes = core.MaxMediaBytes
+
+// downloadTimeout bounds one download so a dead connection cannot hold one
+// of the few download slots forever.
+const downloadTimeout = 10 * time.Minute
+
 type Manager struct {
 	store    *storage.Store
 	dl       Downloader
@@ -102,8 +108,8 @@ func (m *Manager) Dir() string { return m.dir }
 // MaxBytes returns the cache cap in bytes.
 func (m *Manager) MaxBytes() int64 { return m.maxBytes }
 
-// Close stops and joins the eviction worker. In-flight downloads finish on
-// their own contexts, but cannot replace cache state after Close begins.
+// Close stops and joins the eviction worker and aborts in-flight downloads;
+// none can replace cache state after Close begins.
 func (m *Manager) Close() error {
 	m.closeOnce.Do(func() {
 		m.closed.Store(true)
@@ -149,8 +155,13 @@ func (m *Manager) EnsureDownloaded(ctx context.Context, messageRowID int64) (*co
 		md := rowMeta(fresh, fresh.LocalPath)
 		return &md, nil
 	}
-	// We own the download.
+	// We own the download, and others may be waiting on it: it runs on the
+	// manager's context, not the caller's. A client that gave up must not
+	// abort it or leave the row in "downloading" — the result still reaches
+	// the UI through onUpdate.
 	defer m.finishInflight(messageRowID)
+	ctx, cancel := context.WithTimeout(m.ctx, downloadTimeout)
+	defer cancel()
 
 	m.sem <- struct{}{}
 	defer func() { <-m.sem }()
@@ -187,9 +198,17 @@ func (m *Manager) EnsureDownloaded(ctx context.Context, messageRowID int64) (*co
 		return nil, err
 	}
 	if err := m.store.SetMediaDownloaded(ctx, messageRowID, path, int64(len(data))); err != nil {
-		// file is on disk but the row is stranded in "downloading"; mark it
-		// failed so the UI gets a terminal state and retry stays possible
-		m.setState(ctx, row, "failed")
+		if errors.Is(err, storage.ErrNotFound) {
+			// Logout or a dedupe removed the row meanwhile: the decrypted
+			// file must not outlive it, unless another row shares it.
+			if used, useErr := m.store.MediaPathInUse(ctx, path); useErr == nil && !used {
+				_ = os.Remove(path)
+			}
+		} else {
+			// file is on disk but the row is stranded in "downloading"; mark it
+			// failed so the UI gets a terminal state and retry stays possible
+			m.setState(ctx, row, "failed")
+		}
 		m.cacheMu.Unlock()
 		return nil, err
 	}
@@ -279,9 +298,15 @@ func (m *Manager) EvictLRU(ctx context.Context) {
 		ids = append(ids, victim.MessageRowID)
 		removed = append(removed, victim)
 	}
-	if err := m.store.ClearDownloadedMedia(ctx, ids); err != nil {
+	cleared, err := m.store.ClearDownloadedMedia(ctx, ids)
+	if err != nil {
 		logger.Error("media: evict state", "err", err)
 		return
+	}
+	for _, id := range cleared {
+		if row, err := m.store.GetMedia(ctx, id); err == nil {
+			m.notify(id, row.ChatJID, rowMeta(row, ""))
+		}
 	}
 	for _, victim := range removed {
 		logger.Info("media: evicted", "row", victim.MessageRowID, "bytes", victim.Size)
@@ -316,6 +341,17 @@ func (m *Manager) ClearAll(ctx context.Context) error {
 			m.logger().Error("media: clear-all state", "row", r.MessageRowID, "err", err)
 		}
 	}
+	// Files no row claims any more (a deduplicated twin's download) are
+	// decrypted conversation content too.
+	entries, err := os.ReadDir(m.dir)
+	if err != nil {
+		return fmt.Errorf("media: clear-all: %w", err)
+	}
+	for _, e := range entries {
+		if err := os.Remove(filepath.Join(m.dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			m.logger().Error("media: clear-all remove", "err", err)
+		}
+	}
 	return nil
 }
 
@@ -345,7 +381,8 @@ func (m *Manager) finishInflight(rowID int64) {
 }
 
 func (m *Manager) setState(ctx context.Context, row *storage.MediaRow, state string) {
-	if err := m.store.SetMediaState(ctx, row.MessageRowID, state); err != nil {
+	// The state must land even when ctx was cancelled mid-download.
+	if err := m.store.SetMediaState(context.WithoutCancel(ctx), row.MessageRowID, state); err != nil {
 		m.logger().Error("media: set state", "err", err)
 		return
 	}
@@ -397,7 +434,8 @@ func (m *Manager) writeAtomic(row *storage.MediaRow, data []byte) (string, error
 func rowMeta(row *storage.MediaRow, localPath string) core.MediaMeta {
 	return core.MediaMeta{
 		ID: row.MediaID, Kind: row.Kind, MIME: row.MIME, Size: row.Size,
-		State: row.State, LocalPath: localPath,
+		Filename: row.Filename, Width: row.Width, Height: row.Height,
+		DurationMS: row.DurationMS, State: row.State, LocalPath: localPath,
 	}
 }
 

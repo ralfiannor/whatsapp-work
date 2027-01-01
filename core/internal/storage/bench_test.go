@@ -159,6 +159,37 @@ func BenchmarkChatsPage(b *testing.B) {
 // shaped like a real account: most incoming traffic lands in groups that
 // are NOT marked Work (never inbox items), the rest in DMs and one work
 // group.
+// BenchmarkPinnedChats is the extra query the first chat-list page pays:
+// three pins among 1000 chats, all older than the page.
+func BenchmarkPinnedChats(b *testing.B) {
+	st := openTestStore(b)
+	ctx := context.Background()
+	pinned := true
+	var pins []core.ChatSettings
+	for i := range 1000 {
+		jid := fmt.Sprintf("2547001%05d@s.whatsapp.net", i)
+		if err := st.EnsureChat(ctx, core.Chat{JID: jid, Kind: core.KindDirect, DisplayName: "Bench"}); err != nil {
+			b.Fatal(err)
+		}
+		m := msg(fmt.Sprintf("p%d", i), jid, jid, false, 1700000000+int64(i), "hi")
+		if _, err := st.InsertMessage(ctx, &m); err != nil {
+			b.Fatal(err)
+		}
+		if i < 3 {
+			pins = append(pins, core.ChatSettings{JID: jid, Pinned: &pinned})
+		}
+	}
+	if _, err := st.ApplyChatSettings(ctx, pins); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		if got, err := st.PinnedChats(ctx); err != nil || len(got) != 3 {
+			b.Fatalf("pinned = %d, %v", len(got), err)
+		}
+	}
+}
+
 func BenchmarkInbox(b *testing.B) {
 	st := openTestStore(b)
 	ctx := context.Background()

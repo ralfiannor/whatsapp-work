@@ -11,6 +11,7 @@ package whatsapp_test
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 	"google.golang.org/protobuf/proto"
 	"time"
@@ -328,7 +329,7 @@ func TestNormalizeClampsHostileTimestamps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inc.Message.Timestamp < 1_700_000_000-90*86400 {
+	if inc.Message.Timestamp < 1_230_768_000 { // 2009-01-01, before WhatsApp existed
 		t.Fatalf("zero stamp unclamped: %d", inc.Message.Timestamp)
 	}
 }
@@ -785,5 +786,128 @@ func TestNormalizeUndecryptablePlaceholder(t *testing.T) {
 		if got := whatsapp.NormalizeUndecryptable(e, nil).Kind; got != core.IncomingIgnore {
 			t.Errorf("%s: kind = %v, want IncomingIgnore", name, got)
 		}
+	}
+}
+
+func TestNormalizeResentGroupMessageKeepsContent(t *testing.T) {
+	// whatsmeow's own sender adds its sender key to a retried group message.
+	evt := &events.Message{Info: info(group, alice, false, "r1"), Message: &waE2E.Message{
+		Conversation:                 str("hello team"),
+		SenderKeyDistributionMessage: &waE2E.SenderKeyDistributionMessage{GroupID: str(group)},
+	}}
+	inc, err := whatsapp.Normalize([]string{me}, evt, "live", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inc.Kind != core.IncomingNew || inc.Message.Text != "hello team" {
+		t.Fatalf("kind = %s text = %q", inc.Kind, inc.Message.Text)
+	}
+}
+
+func TestNormalizeAddOnsAreNotMessages(t *testing.T) {
+	key := &waCommon.MessageKey{ID: str("p1")}
+	for name, m := range map[string]*waE2E.Message{
+		"poll vote":          {PollUpdateMessage: &waE2E.PollUpdateMessage{PollCreationMessageKey: key}},
+		"pin in chat":        {PinInChatMessage: &waE2E.PinInChatMessage{Key: key}},
+		"keep in chat":       {KeepInChatMessage: &waE2E.KeepInChatMessage{Key: key}},
+		"encrypted reaction": {EncReactionMessage: &waE2E.EncReactionMessage{TargetMessageKey: key}},
+	} {
+		inc, err := whatsapp.Normalize([]string{me}, &events.Message{Info: info(group, alice, false, "v"), Message: m}, "live", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inc.Kind != core.IncomingIgnore {
+			t.Errorf("%s became a %s row (%s)", name, inc.Message.Kind, inc.Message.RawKind)
+		}
+	}
+}
+
+func TestNormalizeContentKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, raw string
+		media           bool
+		msg             *waE2E.Message
+	}{
+		{"poll v3", "unsupported", "poll", false, &waE2E.Message{PollCreationMessageV3: &waE2E.PollCreationMessage{Name: str("lunch?")}}},
+		{"album header", "unsupported", "album", false, &waE2E.Message{AlbumMessage: &waE2E.AlbumMessage{}}},
+		{"video note", "video", "", true, &waE2E.Message{PtvMessage: &waE2E.VideoMessage{Mimetype: str("video/mp4")}}},
+	} {
+		inc, err := whatsapp.Normalize([]string{me}, &events.Message{Info: info(group, alice, false, "k"), Message: tc.msg}, "live", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := inc.Message
+		if string(m.Kind) != tc.kind || m.RawKind != tc.raw || (m.Media != nil) != tc.media {
+			t.Errorf("%s: kind = %s raw = %q media = %v", tc.name, m.Kind, m.RawKind, m.Media != nil)
+		}
+	}
+}
+
+func TestNormalizeMentionPastStorageCap(t *testing.T) {
+	var all []string
+	for i := range 40 {
+		all = append(all, fmt.Sprintf("2547000001%02d@s.whatsapp.net", i))
+	}
+	inc, err := whatsapp.Normalize([]string{me}, &events.Message{Info: info(group, alice, false, "m"), Message: &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: str("all hands"),
+			ContextInfo: &waE2E.ContextInfo{MentionedJID: append(all, me)}}}}, "live", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inc.Message.HasMention || len(inc.Message.MentionedJIDs) != 32 {
+		t.Fatalf("has_mention = %v, stored = %d", inc.Message.HasMention, len(inc.Message.MentionedJIDs))
+	}
+}
+
+func TestNormalizeKeepsOldHistoryDates(t *testing.T) {
+	const newYear2022 = 1_640_995_200
+	evt := &events.Message{Info: info(alice, alice, false, "old"), Message: &waE2E.Message{Conversation: str("happy new year")}}
+	evt.Info.Timestamp = time.Unix(newYear2022, 0)
+	inc, err := whatsapp.Normalize([]string{me}, evt, "history", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inc.Message.Timestamp != newYear2022 {
+		t.Fatalf("stored as %s", time.Unix(inc.Message.Timestamp, 0).UTC())
+	}
+}
+
+func TestNormalizeCaptionEdit(t *testing.T) {
+	inc, err := whatsapp.Normalize([]string{me}, &events.Message{Info: info(group, alice, false, "e2"), Message: &waE2E.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{
+			Key: &waCommon.MessageKey{ID: str("m8")}, Type: waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			EditedMessage: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: str("price: 200"),
+				ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{me}}}},
+		}}}, "live", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inc.Message.Text != "price: 200" || !inc.Message.HasMention {
+		t.Fatalf("text = %q mention = %v", inc.Message.Text, inc.Message.HasMention)
+	}
+}
+
+func TestNormalizeBroadcastListMessageLandsInDirectChat(t *testing.T) {
+	evt := &events.Message{Info: info("1700000000@broadcast", alice, false, "b1"),
+		Message: &waE2E.Message{Conversation: str("shop closed friday")}}
+	inc, err := whatsapp.Normalize([]string{me}, evt, "live", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inc.Kind != core.IncomingNew || inc.Message.ChatJID != alice {
+		t.Fatalf("kind = %s chat = %q", inc.Kind, inc.Message.ChatJID)
+	}
+}
+
+func TestNormalizeDirectRevokeNamesItsSender(t *testing.T) {
+	// The key is written by the peer: it must not be able to name us.
+	inc, err := whatsapp.Normalize([]string{me}, &events.Message{Info: info(alice, alice, false, "x1"), Message: &waE2E.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+			Key: &waCommon.MessageKey{ID: str("mine"), Participant: str(me)}}}}, "live", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inc.Revoke.SenderJID != alice {
+		t.Fatalf("revoke targets a message of %s", inc.Revoke.SenderJID)
 	}
 }

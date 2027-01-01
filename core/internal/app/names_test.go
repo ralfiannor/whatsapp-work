@@ -240,3 +240,39 @@ func TestUsyncRateLimitBacksOffAcrossLaunches(t *testing.T) {
 		t.Fatalf("relaunch inside the backoff queried usync %d times", n)
 	}
 }
+
+// A chat titled with a phone number comes by on every names pass. Only a name
+// that changed may reach the UI: each event costs it a render, and passes run
+// hundreds of times a day.
+func TestNamesPassStaysSilentWithoutChanges(t *testing.T) {
+	_, fw, d, st := newTestApp(t)
+	sub := subscribe(t, d, 512)
+	for i := range 3 {
+		jid := fmt.Sprintf("25470000001%d@s.whatsapp.net", i)
+		fw.push(core.EventMessage{Incoming: core.Incoming{Kind: core.IncomingNew, Message: core.Message{
+			MessageID: "m1", ChatJID: jid, SenderJID: jid, Timestamp: 1700000100,
+			Kind: core.KindText, Text: "hi", Source: "live",
+		}}})
+		waitFor(t, sub, "chat.updated")
+	}
+	before, err := st.GetChat(context.Background(), "254700000010@s.whatsapp.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Any push name re-arms the pass.
+	fw.push(core.EventContacts{Contacts: []core.Contact{{JID: alice, PushName: "Alice"}}})
+	waitFor(t, sub, "contacts.updated")
+	time.Sleep(3 * time.Second) // the pass runs 2 s after the last trigger
+	for {
+		select {
+		case ev := <-sub:
+			if ev.Type == "chat.updated" {
+				t.Fatalf("chat.updated for %q, whose name is still %q", ev.Data.(core.Chat).JID, before.DisplayName)
+			}
+			continue
+		default:
+		}
+		break
+	}
+}
