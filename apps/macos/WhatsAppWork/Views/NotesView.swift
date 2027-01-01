@@ -116,7 +116,7 @@ struct NotesView: View {
         if let id = notes.selectedID, let note = notes.note(id) {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Text(note.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                    Text("Edited \(DisplayDate.full(Int64(note.updatedAt.timeIntervalSince1970)))")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -296,6 +296,14 @@ struct NoteEditor: NSViewRepresentable {
 /// The app replaces the Edit menu's pasteboard group (custom ⌘V routing),
 /// which drops Select All — handle ⌘A here, as ComposerTextView does.
 final class NoteTextView: NSTextView {
+    /// ⌘F while writing searches this note (WhatsAppWorkApp routes it here);
+    /// the app has no Find menu that would do it.
+    func showFindBar() {
+        let action = NSMenuItem()
+        action.tag = NSTextFinder.Action.showFindInterface.rawValue
+        performTextFinderAction(action)
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if window?.firstResponder == self, mods == .command,

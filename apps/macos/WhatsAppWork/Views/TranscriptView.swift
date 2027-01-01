@@ -1625,14 +1625,16 @@ struct MessageBubble: View, Equatable {
             // Media failures get no Retry: bytes are gone after the first
             // attempt; the row's inline line tells the user to re-attach.
             if canRetry && RetryOwnershipPolicy.chat(for: message) != nil {
-                Button("Retry send") { Task { await actions.retrySend(message) } }
+                Button("Retry Send") { Task { await actions.retrySend(message) } }
                 Divider()
             }
-            Button("Reply") {
-                actions.setReply(message, for: message.chat_jid)
-                actions.composerFocusRequest += 1
+            if isStored && !message.revoked {
+                Button("Reply") {
+                    actions.setReply(message, for: message.chat_jid)
+                    actions.composerFocusRequest += 1
+                }
+                    .keyboardShortcut("r", modifiers: [])
             }
-                .keyboardShortcut("r", modifiers: [])
             if let text = message.text, !text.isEmpty {
                 Button("Copy Message") {
                     NSPasteboard.general.clearContents()
@@ -1644,9 +1646,7 @@ struct MessageBubble: View, Equatable {
                     Task { await actions.saveMediaToDisk(message) }
                 }
             }
-            // id > 0: optimistic temp rows have negative ids — the server
-            // has no message to revoke, Delete would 404.
-            if message.from_me && !message.revoked && message.id > 0 {
+            if message.from_me && !message.revoked && isStored {
                 Button("Delete…") { actions.requestDeleteMessage(message) }
             }
             if message.chat_jid.hasSuffix("@g.us") && !message.from_me {
@@ -1654,17 +1654,29 @@ struct MessageBubble: View, Equatable {
                     actions.insertMention(from: message)
                 }
             }
+            if isStored { workItems }
+        }
+    }
+
+    /// Optimistic rows have negative ids until the core has the message:
+    /// every action on one would fail with "not found".
+    private var isStored: Bool { message.id > 0 }
+
+    private var workItems: some View {
+        Group {
             Divider()
-            Menu("React") {
-                ForEach(ReactionPanel.emojis, id: \.self) { emoji in
-                    Button(emoji) { Task { await actions.react(rowID: message.id, emoji: emoji) } }
+            if !message.revoked {
+                Menu("React") {
+                    ForEach(ReactionPanel.emojis, id: \.self) { emoji in
+                        Button(emoji) { Task { await actions.react(rowID: message.id, emoji: emoji) } }
+                    }
+                    if labels.reactions.contains(where: \.mine) {
+                        Divider()
+                        Button("Remove My Reaction") { Task { await actions.react(rowID: message.id, emoji: "") } }
+                    }
                 }
-                if labels.reactions.contains(where: \.mine) {
-                    Divider()
-                    Button("Remove My Reaction") { Task { await actions.react(rowID: message.id, emoji: "") } }
-                }
+                Divider()
             }
-            Divider()
             Button(message.done == true ? "Mark Not Done" : "Done") {
                 Task { await actions.markDone(message, done: !(message.done ?? false)) }
             }

@@ -37,7 +37,13 @@ struct WhatsAppWorkApp: App {
                     // Second keys for menu items, without listing those twice:
                     // the one everybody tries for search, and ⌘+ without ⇧.
                     Group {
-                        Button("Search") { state.searchOpen = true }
+                        Button("Search") {
+                            if let note = NSApp.keyWindow?.firstResponder as? NoteTextView {
+                                note.showFindBar()
+                            } else {
+                                state.searchOpen = true
+                            }
+                        }
                             .keyboardShortcut("f", modifiers: .command)
                         Button("Bigger Text") { textSize = TranscriptTextSize.bigger(textSize) }
                             .keyboardShortcut("=", modifiers: .command)

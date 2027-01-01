@@ -134,7 +134,7 @@ struct ShortcutsView: View {
                 ("⌘V", "Paste a picture or files"), ("⌃⌘Space", "Emoji"), ("Esc", "Cancel the reply"),
             ]),
             ("Work inbox", [("↩", "Open"), ("D", "Done"), ("S", "Snooze 1 hour")]),
-            ("Notes", [("⇧⌘P", "Edit or preview")]),
+            ("Notes", [("⇧⌘P", "Edit or preview"), ("⌘F", "Find in the note")]),
         ],
     ]
 
