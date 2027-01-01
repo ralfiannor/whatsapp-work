@@ -61,6 +61,8 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 - A transcript or member list that failed to load stayed empty or kept
   spinning. It now says so and offers **Try Again**.
 - Search results showed a message's asterisks and links as formatting.
+- Chat rows, quotes, the inbox and notifications showed the marks of
+  formatted text ("\*Reminder\*" instead of "Reminder").
 - Replying to the latest message, or writing a second line, no longer pushes
   that message out of sight. New messages are followed reliably at the end of
   a chat, and move nothing while you read further up.
