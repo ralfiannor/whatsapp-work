@@ -49,5 +49,6 @@ final class DraftArchiveTests: XCTestCase {
                        "One message has not been sent. Quitting deletes it.")
         XCTAssertEqual(QuitWarning.text(messages: 2, sendingFile: true),
                        "2 messages have not been sent. Quitting deletes them.\nA file is still being sent.")
+        XCTAssertNotNil(QuitWarning.text(messages: 0, sendingFile: false, syncing: true))
     }
 }

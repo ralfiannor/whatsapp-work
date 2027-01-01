@@ -331,9 +331,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if let state = AppDelegate.state {
-            if let warning = QuitWarning.text(messages: state.unsentMessageCount(), sendingFile: state.sendingMedia) {
+            if let warning = QuitWarning.text(messages: state.unsentMessageCount(), sendingFile: state.sendingMedia,
+                                              syncing: state.syncProgress != nil) {
                 let alert = NSAlert()
-                alert.messageText = "Quit before everything is sent?"
+                alert.messageText = "Quit now?"
                 alert.informativeText = warning
                 alert.addButton(withTitle: "Cancel")
                 alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true

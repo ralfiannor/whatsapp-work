@@ -163,11 +163,12 @@ enum TranscriptTextSize {
 
 /// What the user is asked about before the app quits; nil when nothing is lost.
 enum QuitWarning {
-    static func text(messages: Int, sendingFile: Bool) -> String? {
+    static func text(messages: Int, sendingFile: Bool, syncing: Bool = false) -> String? {
         var lines: [String] = []
         if messages == 1 { lines.append("One message has not been sent. Quitting deletes it.") }
         if messages > 1 { lines.append("\(messages) messages have not been sent. Quitting deletes them.") }
         if sendingFile { lines.append("A file is still being sent.") }
+        if syncing { lines.append("Your history is still syncing. Messages that have not arrived yet may stay missing on this Mac.") }
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 }

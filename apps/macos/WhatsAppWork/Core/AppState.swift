@@ -338,7 +338,7 @@ final class AppState: ObservableObject {
             }
             .store(in: &cancellables) // a sink must be retained to stay alive
         observeWake()
-        observeTimeZone()
+        observeCalendar()
         updater.onMessage = { [weak self] in self?.toast = $0 }
         updater.startAutomaticChecks()
     }
@@ -474,6 +474,7 @@ final class AppState: ObservableObject {
                 await self.connectWS(capturedClient)
                 return self.isCurrentRefreshClient(capturedClient) ? .success : .cancelled
             case .chats:
+                guard !self.sessionMissing else { return .success }
                 let source: ChatRefreshSource = reason == .initial ? .initial : .reconnect
                 let result = await self.refreshChats(
                     capturedClient,
@@ -714,8 +715,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// The core has no account: what it still stores is not to be shown.
+    private var sessionMissing = false
+
     func handleConnectionState(_ state: String) {
         connectionState = state
+        let linkedAgain = sessionMissing && state == "connected"
+        sessionMissing = state == "logged_out" || (sessionMissing && !linkedAgain)
         adoptSessionState(state)
         if state == "logged_out" {
             sidecar.handleSleepSignal(.logout)
@@ -726,10 +732,10 @@ final class AppState: ObservableObject {
             clearSessionData()
         } else if state == "connected", let client = runtimeClient {
             scheduleContactNameRefreshes(for: client)
-            if ownJIDValue == nil {
+            if ownJIDValue == nil || linkedAgain {
                 // Linked after this socket opened: only /session names the
                 // account (own-mention highlighting, sender of own rows).
-                Task { await refreshSession(client, includeChats: false) }
+                Task { await refreshSession(client, includeChats: linkedAgain) }
             }
         }
     }
@@ -1489,6 +1495,9 @@ final class AppState: ObservableObject {
         guard let s = try? await client.sessionInfo(), isCurrentRefreshClient(client) else { return false }
 
         connectionState = s.state
+        let wasMissing = sessionMissing
+        sessionMissing = s.state == "logged_out" || s.state == "linking"
+        let includeChats = includeChats || (wasMissing && !sessionMissing) // held back until now
         if connectionNotice != s.notice { connectionNotice = s.notice }
         if s.state == "logged_out" {
             sidecar.handleSleepSignal(.logout)
@@ -1540,7 +1549,10 @@ final class AppState: ObservableObject {
                               filter: String,
                               source: ChatRefreshSource,
                               authoritativeEpoch: ConnectionRefreshEpoch? = nil) async -> ChatRefreshResult {
-        await connectionRefresh.runChat(
+        // The core keeps the chats of an account that was unlinked from the
+        // phone. They must not reach the next one's list.
+        guard !sessionMissing else { return .cancelled }
+        return await connectionRefresh.runChat(
             client: client,
             filter: filter,
             source: source,
@@ -1917,6 +1929,8 @@ final class AppState: ObservableObject {
             }
             mentionTargets = mentionTargetStore[chat] ?? [:]
             lastOpenedChat = chat
+            // Left before it was shown: coming back may be mere browsing.
+            readsAwaitingPage = readsAwaitingPage.filter { $0.key == chat }
         }
     }
 
@@ -1942,10 +1956,6 @@ final class AppState: ObservableObject {
     func retryTranscript(_ chat: String) async {
         failedPages.remove(chat)
         await previewChat(chat)
-        if !failedPages.contains(chat), selectedChat == chat,
-           let source = readsAwaitingPage.removeValue(forKey: chat) {
-            await commitRead(chat, source: source)
-        }
     }
 
     /// The List binding owns selection changes. Its observer only asks for a
@@ -1993,6 +2003,8 @@ final class AppState: ObservableObject {
             return
         }
         let page = performanceSignposts.beginMessagePage()
+        if messagesByChat[request.chatJID] == nil { loadingFirstPages.insert(request.chatJID) }
+        defer { loadingFirstPages.remove(request.chatJID) }
         do {
             let res = try await client.messages(chat: request.chatJID)
             guard isCurrentRefreshClient(client),
@@ -2040,6 +2052,11 @@ final class AppState: ObservableObject {
         if request.chatJID.hasSuffix("@g.us") {
             Task { await loadMembers(for: request.chatJID) }
         }
+        if !failedPages.contains(request.chatJID),
+           let source = readsAwaitingPage.removeValue(forKey: request.chatJID) {
+            loadingFirstPages.remove(request.chatJID)
+            await commitRead(request.chatJID, source: source)
+        }
     }
 
     /// Re-resolves the chat's "N unread" divider. A boundary that was already
@@ -2056,12 +2073,13 @@ final class AppState: ObservableObject {
         )
     }
 
-    /// Chats somebody opened whose messages did not load.
+    /// Chats somebody opened whose messages are not on screen yet.
     private var readsAwaitingPage: [String: ChatOpenSource] = [:]
+    private var loadingFirstPages: Set<String> = []
 
     func commitRead(_ chat: String, source: ChatOpenSource) async {
         guard source.acknowledgesRead else { return }
-        guard !failedPages.contains(chat) else {
+        guard !failedPages.contains(chat), !loadingFirstPages.contains(chat) else {
             readsAwaitingPage[chat] = source // nothing was shown, so nothing was read
             return
         }
@@ -2670,17 +2688,29 @@ final class AppState: ObservableObject {
         enforceTranscriptRetention()
     }
 
+    /// The running batch and its files that are out. They wait in
+    /// `stagedFiles` for its end, and a quit before that must not keep them.
+    private var batch: (chat: String, draft: String, sent: [URL])?
+
+    /// Where a chat's files and draft are: folded meanwhile, in the other chat.
+    private func composerHome(_ chat: String) -> String {
+        stagedFiles[chat] == nil ? foldedInto[chat] ?? chat : chat
+    }
+
     /// Sends the files waiting in `chat`, the caption with the first one.
     /// Meanwhile another chat, or no window at all, may be on screen, so all
     /// that must be right afterwards is settled here, not in the composer.
     func sendStagedFiles(in chat: String, draft: String, caption: String,
                          visibleDraft: @MainActor () -> String) async -> ComposerMediaSendCompletion {
-        // Folded meanwhile, its files and draft are in the other chat.
-        func home() -> String { stagedFiles[chat] == nil ? foldedInto[chat] ?? chat : chat }
+        func home() -> String { composerHome(chat) }
+        if batch == nil { batch = (chat, draft, []) } // else this one is refused
         let outcome = await mediaSubmit.submit(
             chatJID: chat, draft: draft, attachmentURLs: stagedFiles[chat] ?? [], caption: caption,
             send: { request in
-                await self.sendAttachment(url: request.attachmentURL, caption: request.caption, in: request.chatJID)
+                let sent = await self.sendAttachment(
+                    url: request.attachmentURL, caption: request.caption, in: request.chatJID)
+                if sent { self.batch?.sent.append(request.attachmentURL) }
+                return sent
             },
             completionState: {
                 ComposerMediaCompositionSnapshot(
@@ -2691,6 +2721,7 @@ final class AppState: ObservableObject {
                 )
             }
         )
+        if outcome.accepted || !mediaSubmit.isSubmitting { batch = nil } // settled below
         let owner = home()
         if !outcome.sentURLs.isEmpty {
             stagedFiles[owner]?.removeAll { outcome.sentURLs.contains($0) }
@@ -3442,7 +3473,16 @@ final class AppState: ObservableObject {
             let targets = composerMentionTargets(for: chat)
             if !targets.isEmpty { archive.mentions[chat] = targets }
         }
-        archive.files = stagedFiles.filter { !$0.value.isEmpty }.mapValues { $0.map(\.path) }
+        var files = stagedFiles
+        if let batch, !batch.sent.isEmpty {
+            let chat = composerHome(batch.chat)
+            files[chat]?.removeAll { batch.sent.contains($0) }
+            if archive.drafts[chat] == batch.draft { // went with the first file
+                archive.drafts[chat] = nil
+                archive.mentions[chat] = nil
+            }
+        }
+        archive.files = files.filter { !$0.value.isEmpty }.mapValues { $0.map(\.path) }
         return archive
     }
 
@@ -3607,15 +3647,22 @@ final class AppState: ObservableObject {
         pollTimer = nil
     }
 
-    private func observeTimeZone() {
+    private func observeCalendar() {
         NotificationCenter.default.addObserver(
             forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 NSTimeZone.resetSystemTimeZone()
                 DisplayDate.adoptTimeZone()
+                self?.objectWillChange.send()
                 self?.contactNamesVersion += 1 // the rows on screen show times
             }
+        }
+        // "Today" and "Yesterday" move on without an event from the core.
+        NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.objectWillChange.send() }
         }
     }
 
