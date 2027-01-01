@@ -1731,7 +1731,7 @@ final class AppState: ObservableObject {
 
     // MARK: bare mention-token resolution (previews / quotes / notifications)
 
-    /// Group mention texts arrive with raw numeric tokens ("@66061428912159")
+    /// Group mention texts arrive with raw numeric tokens ("@254700000001")
     /// while the transcript resolves them through the message's
     /// mentioned_jids. Chat-list previews, quoted lines and notifications
     /// carry ONLY the raw text — this resolver maps the number back to the

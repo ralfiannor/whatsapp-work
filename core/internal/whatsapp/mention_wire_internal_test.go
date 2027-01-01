@@ -42,7 +42,7 @@ func TestMentionJIDsForWire(t *testing.T) {
 
 	// LID-space group (new-format JID with dash): known PN maps to its LID,
 	// unknown JIDs pass through.
-	lidGroup := types.NewJID("6285222000002-1589438461", types.GroupServer)
+	lidGroup := types.NewJID("6285222000002-1600000000", types.GroupServer)
 	got := c.mentionJIDsForWire(lidGroup, []string{pn.String(), "4999999999999@s.whatsapp.net"})
 	if len(got) != 2 || got[0] != lid.ToNonAD().String() || got[1] != "4999999999999@s.whatsapp.net" {
 		t.Fatalf("lid-space mapping = %v", got)
