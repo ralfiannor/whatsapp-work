@@ -394,6 +394,7 @@ private struct MessageList: View, Equatable {
                             if case let .some(.row(rowID, count)) = unreadMarker,
                                rowID == m.id {
                                 UnreadDivider(count: count) {
+                                    scrollBridge.willShowLatest()
                                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
                                         proxy.scrollTo("bottom", anchor: .bottom)
                                     }
@@ -420,7 +421,7 @@ private struct MessageList: View, Equatable {
             // Older-message paging trigger: the List's clip-view offset, not
             // a sentinel row's onAppear (which never fires on macOS).
             .background(
-                TopPagingMonitor(chatJID: chatJID, bridge: scrollBridge,
+                TopPagingMonitor(chatJID: chatJID, rowMetrics: [fontSize, Double(rowPadding)], bridge: scrollBridge,
                                  onReachTop: { await automaticTopPaging(proxy) })
             )
             .focused($listFocused)
@@ -451,6 +452,7 @@ private struct MessageList: View, Equatable {
             .overlay(alignment: .bottomTrailing) {
                 if !messages.isEmpty && snoozeFor == nil && reactFor == nil {
                     JumpButton(bridge: scrollBridge, messages: messages) {
+                        scrollBridge.willShowLatest()
                         withAnimation(reduceMotion ? nil : .default) {
                             proxy.scrollTo("bottom", anchor: .bottom)
                         }
@@ -471,6 +473,7 @@ private struct MessageList: View, Equatable {
             .onChange(of: messages.last?.id) { old, _ in
                 // Negative ids are messages just sent from here: always show.
                 if scrollBridge.followsEnd || (messages.last?.id ?? 0) < 0 {
+                    scrollBridge.willShowLatest()
                     proxy.scrollTo("bottom", anchor: .bottom)
                 } else {
                     scrollBridge.messagesArrived(after: NewMessagesBelow.lastSeen(endingAt: old, in: messages))
@@ -585,7 +588,8 @@ private struct MessageList: View, Equatable {
 
     private func replyToSelection() -> KeyPress.Result {
         guard let id = selectedRowID,
-              let m = messages.first(where: { $0.id == id }) else { return .ignored }
+              let m = messages.first(where: { $0.id == id }),
+              m.id > 0, !m.revoked else { return .ignored } // nothing to quote yet, or any more
         state.setReply(m, for: m.chat_jid)
         state.composerFocusRequest += 1
         return .handled
@@ -625,7 +629,9 @@ private struct MessageList: View, Equatable {
         // pass — called synchronously the List ignores it.
         DispatchQueue.main.async {
             scrollBridge.willJump()
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
+            // At once while a page is on its way: landing in the middle of
+            // the animation, it would hold the row passing by.
+            withAnimation(reduceMotion || loadingOlder ? nil : .easeOut(duration: 0.25)) {
                 proxy.scrollTo(m.id, anchor: .center)
             }
         }
@@ -920,7 +926,14 @@ struct ComposerBar: View {
             inputRow
         }
         .padding(10)
-        .onAppear { draft = state.draftStore[chatJID] ?? "" }
+        .onAppear {
+            draft = state.draftStore[chatJID] ?? ""
+            attachments = state.stagedFiles[chatJID] ?? []
+        }
+        .onChange(of: attachments) { _, files in
+            // Files on their way are not waiting: submit() settles them.
+            if !mediaSubmitAction.isSubmitting { state.stagedFiles[chatJID] = files }
+        }
         .onChange(of: draft) { _, d in
             if state.draftStore[chatJID] != d {
                 mediaSubmitAction.noteCompositionChanged(for: chatJID)
@@ -960,7 +973,8 @@ struct ComposerBar: View {
         }
         .onChange(of: chatJID) { _, newChat in
             draft = state.draftStore[newChat] ?? ""
-            attachments = [] // staged files belong to the chat they were picked in
+            // Staged files belong to the chat they were picked in, and wait there.
+            attachments = state.stagedFiles[newChat] ?? []
             mentionActive = false
             mentionPrefix = ""
             // Roster MUST follow the chat: mentionMembers is @State fetched
@@ -1317,6 +1331,10 @@ struct ComposerBar: View {
         // Attachment flow: files + caption (draft) leave together.
         if !attachments.isEmpty {
             let ownerChatJID = chatJID
+            let files = attachments
+            // On their way: reopening the chat meanwhile must not offer them
+            // again, or they would go out twice.
+            state.stagedFiles[ownerChatJID] = nil
             let outcome = await mediaSubmitAction.submit(
                 chatJID: ownerChatJID,
                 draft: draft,
@@ -1345,9 +1363,14 @@ struct ComposerBar: View {
                 draft = ""
                 mentionActive = false
             }
-            let sent = outcome.completion.removedAttachmentURLs
-            if !sent.isEmpty {
-                attachments.removeAll { sent.contains($0) }
+            let unsent = files.filter { !outcome.sentURLs.contains($0) }
+            if state.selectedChat == ownerChatJID {
+                attachments.removeAll { outcome.sentURLs.contains($0) }
+                // Left and came back while they were sent: the strip is empty.
+                if attachments.isEmpty { attachments = unsent }
+                state.stagedFiles[ownerChatJID] = attachments
+            } else if state.screen == .main {
+                state.stagedFiles[ownerChatJID] = unsent
             }
             return
         }

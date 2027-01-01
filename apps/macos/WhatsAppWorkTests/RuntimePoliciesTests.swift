@@ -4631,6 +4631,8 @@ final class RuntimeStateRegressionTests: XCTestCase {
         state.chats = [runtimeChat(lid)]
         state.selectedChat = lid
         state.draftStore[lid] = "half a sentence"
+        let file = URL(fileURLWithPath: "/tmp/report.pdf")
+        state.stagedFiles[lid] = [file]
 
         endpoints.emitEvent(.chatRemoved(lid, mergedInto: phone))
         endpoints.emitEvent(.chatUpdated(runtimeChat(phone)))
@@ -4639,6 +4641,7 @@ final class RuntimeStateRegressionTests: XCTestCase {
         XCTAssertEqual(state.selectedChat, phone)
         XCTAssertEqual(state.draftStore[phone], "half a sentence")
         XCTAssertNil(state.draftStore[lid])
+        XCTAssertEqual(state.stagedFiles, [phone: [file]])
     }
 
     func testRefusalNoticeFollowsTheConnection() async {

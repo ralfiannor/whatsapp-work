@@ -391,6 +391,7 @@ final class InteractionPoliciesTests: XCTestCase {
         XCTAssertTrue(outcome.completion.clearsOwnerDraft)
         XCTAssertTrue(outcome.completion.clearsVisibleDraft)
         XCTAssertEqual(outcome.completion.removedAttachmentURLs, files)
+        XCTAssertEqual(outcome.sentURLs, files)
         XCTAssertFalse(action.isSubmitting)
         XCTAssertEqual(action.sendingTotal, 0)
     }
@@ -419,6 +420,7 @@ final class InteractionPoliciesTests: XCTestCase {
         XCTAssertTrue(outcome.completion.clearsOwnerDraft)
         XCTAssertTrue(outcome.completion.clearsVisibleDraft)
         XCTAssertEqual(outcome.completion.removedAttachmentURLs, [files[0]])
+        XCTAssertEqual(outcome.sentURLs, [files[0]])
         XCTAssertFalse(action.isSubmitting)
     }
 

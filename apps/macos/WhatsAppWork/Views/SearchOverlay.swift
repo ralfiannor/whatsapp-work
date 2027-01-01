@@ -6,6 +6,7 @@ struct SearchOverlay: View {
     @State private var query = ""
     @State private var results: SearchResponse?
     @State private var searching = false
+    @State private var request: Task<Void, Never>?
     @State private var failed = false
     /// The query `results` belong to.
     @State private var answered: String?
@@ -51,13 +52,17 @@ struct SearchOverlay: View {
         .onKeyPress(.downArrow) { moveSelection(1) }
         .onKeyPress(.upArrow) { moveSelection(-1) }
         .onAppear { focused = true }
+        .onDisappear { request?.cancel() }
         .onChange(of: query) { _, q in
             selection = 0
-            Task {
+            // Cancelling reaches the core: ranking a common word for a query
+            // nobody waits for any more would delay the next one.
+            request?.cancel()
+            request = Task {
                 // Local FTS answers in ~10 ms; 250 ms of debounce only added
                 // perceived lag. Still long enough to swallow fast typing.
                 try? await Task.sleep(for: .milliseconds(120))
-                guard query == q else { return } // debounce
+                guard !Task.isCancelled, query == q else { return } // debounce
                 await search()
             }
         }
@@ -102,9 +107,10 @@ struct SearchOverlay: View {
                     if answered == trimmedQuery, flatRows.indices.contains(selection) {
                         open(flatRows[selection])
                     } else {
-                        Task {
+                        request?.cancel()
+                        request = Task {
                             await search()
-                            guard answered == trimmedQuery, let first = flatRows.first else { return }
+                            guard !Task.isCancelled, answered == trimmedQuery, let first = flatRows.first else { return }
                             // Nobody has seen this row yet, so it must not
                             // turn an order number into a chat.
                             if case .number = first, !trimmedQuery.hasPrefix("+") { return }
@@ -277,10 +283,12 @@ struct SearchOverlay: View {
             results = nil
             answered = ""
             failed = false
+            searching = false
             return
         }
         searching = true
-        defer { searching = false }
+        // A cancelled search leaves the spinner to the one that replaced it.
+        defer { if !Task.isCancelled { searching = false } }
         let res: SearchResponse?
         do {
             res = try await state.runSearch(q)
@@ -289,7 +297,7 @@ struct SearchOverlay: View {
         }
         // A slower stale response (Enter racing the debounce) must not
         // overwrite results for a newer query.
-        guard trimmedQuery == q else { return }
+        guard !Task.isCancelled, trimmedQuery == q else { return }
         results = res
         answered = res == nil ? nil : q
         failed = res == nil

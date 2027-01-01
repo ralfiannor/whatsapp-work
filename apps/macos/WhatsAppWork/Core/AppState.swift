@@ -89,6 +89,8 @@ final class AppState: ObservableObject {
     /// Per-chat composer drafts (not published: keystrokes must stay inside
     /// ComposerBar). Switching chats preserves, returning restores.
     var draftStore: [String: String] = [:]
+    /// Files picked but not sent yet, per chat, like the drafts.
+    var stagedFiles: [String: [URL]] = [:]
     /// Per-chat @mention target maps — the jid→"@Label" pairs that make a
     /// restored draft's "@Name" tokens send as real mentions.
     var mentionTargetStore: [String: [String: String]] = [:]
@@ -661,6 +663,10 @@ final class AppState: ObservableObject {
             if let mergedInto, let typed = draftStore.removeValue(forKey: jid), !typed.isEmpty,
                (draftStore[mergedInto] ?? "").isEmpty {
                 draftStore[mergedInto] = typed
+            }
+            if let mergedInto, let files = stagedFiles.removeValue(forKey: jid), !files.isEmpty,
+               (stagedFiles[mergedInto] ?? []).isEmpty {
+                stagedFiles[mergedInto] = files
             }
             if selectedChat == jid {
                 // A fold keeps the conversation open under its phone JID.
@@ -1446,6 +1452,7 @@ final class AppState: ObservableObject {
         readCommitAction = ReadCommitAction()
         previewLoadCoordinator = PreviewLoadCoordinator()
         draftStore = [:]
+        stagedFiles = [:]
         mentionTargetStore = [:]
         mentionGenerations = ChatMentionGenerationStore()
         replyStore.clear()
@@ -2067,6 +2074,18 @@ final class AppState: ObservableObject {
               source: ChatOpenSource) async {
         await previewChat(chat, anchorMessageID: anchorMessageID)
         await commitRead(chat, source: source)
+    }
+
+    /// From a click (`toWrite`) the keyboard goes to the composer: left in
+    /// the inbox list, a reply typed right away would snooze and finish
+    /// conversations by its letters.
+    func openFromInbox(_ chat: String, anchorMessageID: String? = nil, toWrite: Bool = false) {
+        Task {
+            await open(chat, anchorMessageID: anchorMessageID, source: .inbox)
+            // Again: a composer that was not on screen missed the first one.
+            if toWrite, selectedChat == chat, !composerFieldFocused { composerFocusRequest += 1 }
+        }
+        if toWrite { Task { composerFocusRequest += 1 } }
     }
 
     func openNotes() {

@@ -121,6 +121,14 @@ final class UISnapshotTests: XCTestCase {
         XCTAssertGreaterThan(clip.documentView?.frame.height ?? 0, height + 100, "the last row grew")
         XCTAssertLessThan(belowViewport(), 40, "a row that grows at the end stays in sight")
 
+        UserDefaults.standard.set(16.5, forKey: TranscriptTextSize.key)
+        defer { UserDefaults.standard.removeObject(forKey: TranscriptTextSize.key) }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertLessThan(belowViewport(), 40, "larger text keeps the end in sight")
+        UserDefaults.standard.removeObject(forKey: TranscriptTextSize.key)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertLessThan(belowViewport(), 40, "and so does the standard size again")
+
         // The composer shrinks in the same turn: that must not undo the jump.
         state.clearReply(for: Fixture.group)
         state.pendingAnchor = .init(chatJID: Fixture.group, messageID: "FIXTURE10040")
@@ -152,6 +160,19 @@ final class UISnapshotTests: XCTestCase {
         XCTAssertLessThan(belowViewport(), 40, "back at the end, new messages are followed again")
     }
 
+    /// A closed window must not count as there, and a shown one must: menu
+    /// items and notifications would do nothing, or open a second one.
+    func testMainWindowIsKnownWhileItIsOpen() throws {
+        let window = makeWindow(NSHostingView(rootView: Color.clear.background(MainWindowReader())), size: Self.minimum)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(MainWindow.window === window)
+        window.close()
+        XCTAssertNil(MainWindow.window)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        XCTAssertTrue(MainWindow.window === window, "SwiftUI brought the same window back")
+        window.close()
+    }
+
     /// Real clicks on an inbox row: its text opens the chat, its buttons do
     /// not (they once did both, and Done sent read receipts).
     func testInboxDoneDoesNotOpenTheChat() async throws {
@@ -172,6 +193,7 @@ final class UISnapshotTests: XCTestCase {
         XCTAssertNil(state.selectedChat, "Done must not open the chat")
         try await click(window, x: 90, fromTop: 128)
         XCTAssertEqual(state.selectedChat, Fixture.group, "the text opens it")
+        XCTAssertTrue(state.composerFieldFocused, "typing goes to the reply, not to the list's D and S keys")
     }
 
     private func click(_ window: NSWindow, x: CGFloat, fromTop y: CGFloat) async throws {

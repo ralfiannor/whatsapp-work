@@ -109,9 +109,15 @@ struct InboxView: View {
             }
         }
         .listStyle(.sidebar)
-        .onKeyPress("d") { actOnSelection { await state.markConversationDone($0) } }
-        .onKeyPress("s") {
-            actOnSelection { await state.snoozeConversation($0, until: AppState.snoozeOneHour) }
+        // A held key acts once: the selection moves on, so each repeat would
+        // finish a conversation nobody has looked at.
+        .onKeyPress("d", phases: [.down, .repeat]) { press in
+            press.phase == .repeat ? .handled : actOnSelection { await state.markConversationDone($0) }
+        }
+        .onKeyPress("s", phases: [.down, .repeat]) { press in
+            press.phase == .repeat ? .handled : actOnSelection {
+                await state.snoozeConversation($0, until: AppState.snoozeOneHour)
+            }
         }
         .onKeyPress(.return) {
             guard let conversation = selectedConversation else { return .ignored }
@@ -228,13 +234,13 @@ struct ConversationRow: View {
     /// On the texts, never on the whole row: a simultaneous gesture there also
     /// fires for the buttons, and Done opened the chat and marked it read.
     private var opensOnTap: OpensOnTap {
-        OpensOnTap { Self.open(conversation, in: state) }
+        OpensOnTap {
+            state.openFromInbox(conversation.chat_jid, anchorMessageID: conversation.last_message_id, toWrite: true)
+        }
     }
 
     static func open(_ conversation: InboxConversation, in state: AppState) {
-        Task {
-            await state.open(conversation.chat_jid, anchorMessageID: conversation.last_message_id, source: .inbox)
-        }
+        state.openFromInbox(conversation.chat_jid, anchorMessageID: conversation.last_message_id)
     }
 
     private var accessibilityText: String {
@@ -335,10 +341,10 @@ struct SnoozedRow: View {
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
-        .onTapGesture { Task { await state.open(conversation.chat_jid, source: .inbox) } }
+        .onTapGesture { state.openFromInbox(conversation.chat_jid, toWrite: true) }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction { Task { await state.open(conversation.chat_jid, source: .inbox) } }
+        .accessibilityAction { state.openFromInbox(conversation.chat_jid) }
         .accessibilityAction(named: "Wake") { Task { await state.wakeConversation(conversation.chat_jid) } }
     }
 }
@@ -351,7 +357,7 @@ struct StarredRow: View {
 
     var body: some View {
         Button {
-            Task { await state.open(chat.jid, source: .inbox) }
+            state.openFromInbox(chat.jid, toWrite: true)
         } label: {
             HStack(spacing: 4) {
                 Text(chat.kind == "group" ? "#" : "@")
@@ -408,7 +414,7 @@ struct DoneRow: View {
     }
 
     private func openItem() {
-        Task { await state.open(item.chat_jid, anchorMessageID: item.message_id, source: .inbox) }
+        state.openFromInbox(item.chat_jid, anchorMessageID: item.message_id, toWrite: true)
     }
 
     private func reopen() {

@@ -126,12 +126,19 @@ struct SnoozeOption: Identifiable {
 
     var id: Character { key }
 
-    @MainActor static let all: [SnoozeOption] = [
-        SnoozeOption(title: "1 Hour", key: "h", label: "1 hour", until: { AppState.snoozeOneHour }),
-        SnoozeOption(title: "Tomorrow at 09:00", key: "t", label: "tomorrow 09:00",
-                     until: { AppState.nextMorning() }),
-        SnoozeOption(title: "Next Week", key: "w", label: "next week", until: { AppState.snoozeNextWeek() }),
-    ]
+    @MainActor static var all: [SnoozeOption] { all(at: Date()) }
+
+    /// Before nine the next morning is today's.
+    @MainActor static func all(at now: Date) -> [SnoozeOption] {
+        let morning = Date(timeIntervalSince1970: TimeInterval(AppState.nextMorning(from: now)))
+        let day = Calendar.current.isDate(morning, inSameDayAs: now) ? "today" : "tomorrow"
+        return [
+            SnoozeOption(title: "1 Hour", key: "h", label: "1 hour", until: { AppState.snoozeOneHour }),
+            SnoozeOption(title: "\(day.capitalized) at 09:00", key: "t", label: "\(day) 09:00",
+                         until: { AppState.nextMorning() }),
+            SnoozeOption(title: "Next Week", key: "w", label: "next week", until: { AppState.snoozeNextWeek() }),
+        ]
+    }
 }
 
 /// Transcript (and composer) text size, in points.

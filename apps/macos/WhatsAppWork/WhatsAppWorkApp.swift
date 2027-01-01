@@ -172,11 +172,15 @@ enum MainWindow {
     private static var openedAt = Date.distantPast
 
     static func show() {
-        if let window, window.isMiniaturized {
-            window.deminiaturize(nil)
-        } else if let window, window.isVisible {
-            // A sheet keeps the keyboard.
-            if !window.isKeyWindow, window.attachedSheet == nil { window.makeKeyAndOrderFront(nil) }
+        // Hidden with the app, a window reports "not visible", as a closed
+        // one does. Only closing it clears `window`.
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if let window {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            } else if !window.isKeyWindow, window.attachedSheet == nil { // a sheet keeps the keyboard
+                window.makeKeyAndOrderFront(nil)
+            }
         } else if Date().timeIntervalSince(openedAt) > 1 {
             // A held shortcut repeats before the window is there.
             openedAt = Date()
@@ -185,12 +189,27 @@ enum MainWindow {
     }
 }
 
-/// Reports the window its view lands in.
-private struct MainWindowReader: NSViewRepresentable {
+/// Reports the window its view is in while that window is open.
+struct MainWindowReader: NSViewRepresentable {
     final class Probe: NSView {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let window { MainWindow.window = window }
+            NotificationCenter.default.removeObserver(self)
+            guard let window else { return }
+            MainWindow.window = window
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(closed), name: NSWindow.willCloseNotification, object: window)
+            // SwiftUI may bring the same window back after closing it.
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(shown), name: NSWindow.didBecomeKeyNotification, object: window)
+        }
+
+        @objc private func closed() {
+            if MainWindow.window === window { MainWindow.window = nil }
+        }
+
+        @objc private func shown() {
+            MainWindow.window = window
         }
     }
 

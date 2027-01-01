@@ -65,6 +65,11 @@ final class TranscriptScrollBridge: ObservableObject {
     func willJump() {
         probe?.willJump()
     }
+
+    /// Call right before scrolling to the latest message, for the same reason.
+    func willShowLatest() {
+        probe?.willShowLatest()
+    }
 }
 
 /// Scroll-position trigger for older-message paging.
@@ -83,6 +88,8 @@ struct TopPagingMonitor: NSViewRepresentable {
     /// The probe outlives chat switches (MessageList keeps its identity);
     /// a new chat re-arms the initial-layout guard.
     var chatJID: String
+    /// Changes with what makes every row another height (text size, spacing).
+    var rowMetrics: [Double]
     var bridge: TranscriptScrollBridge
     /// Fetches one older page; true when rows were prepended.
     var onReachTop: @MainActor () async -> Bool
@@ -104,6 +111,10 @@ struct TopPagingMonitor: NSViewRepresentable {
         if view.chatJID != chatJID {
             view.chatJID = chatJID
             view.resetForNewTranscript()
+        }
+        if view.rowMetrics != rowMetrics {
+            view.rowMetrics = rowMetrics
+            view.holdEnd()
         }
         // The List's scroll view may not exist yet when the probe first
         // lands in the window; retry after this update pass.
@@ -127,6 +138,7 @@ struct TopPagingMonitor: NSViewRepresentable {
         private var jumpDeadline = Date.distantPast
         var followsEnd: Bool { atBottom && Date() > jumpDeadline }
         var chatJID = ""
+        var rowMetrics: [Double] = []
 
         private weak var observedClip: NSClipView?
         private weak var observedDocument: NSView?
@@ -262,6 +274,16 @@ struct TopPagingMonitor: NSViewRepresentable {
         /// sight. Held, not moved once: a new width wraps the rows again over
         /// several passes.
         @objc private func clipFrameChanged() {
+            if followsEnd {
+                holdEnd()
+            } else if heldBottomDistance == nil {
+                // A taller viewport may have reached the end without a scroll.
+                updatePosition()
+            }
+        }
+
+        /// Keeps the end in sight while the rows settle into new heights.
+        func holdEnd() {
             guard let clip = observedClip, followsEnd else { return }
             hold(clip.bounds.height + endDistance)
             applyHold()
@@ -276,19 +298,39 @@ struct TopPagingMonitor: NSViewRepresentable {
             // A row grew below or inside the viewport (a photo loaded, larger
             // text). Next turn: in a jump the rows are measured, and this
             // called, before the new position is announced.
-            guard followsEnd, !endCheckScheduled else { return }
+            guard !endCheckScheduled else { return }
             endCheckScheduled = true
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.endCheckScheduled = false
-                guard self.followsEnd, self.heldBottomDistance == nil, let clip = self.observedClip else { return }
-                self.scroll(toBottomDistance: clip.bounds.height + self.endDistance)
+                self?.endCheckScheduled = false
+                self?.checkEnd()
+            }
+        }
+
+        private func checkEnd() {
+            guard let clip = observedClip, heldBottomDistance == nil else { return }
+            if followsEnd {
+                scroll(toBottomDistance: clip.bounds.height + endDistance)
+            } else if !atBottom {
+                updatePosition() // the rows may have shrunk until all fit
             }
         }
 
         func willJump() {
             endHold()
             jumpDeadline = Date().addingTimeInterval(0.5)
+            // The jump may have ended at the latest message, and another one
+            // may have arrived meanwhile: nothing followed it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                guard let self, self.followsEnd else { return }
+                self.checkEnd()
+                self.bridge?.positionChanged()
+            }
+        }
+
+        func willShowLatest() {
+            endHold()
+            endDistance = 0
+            jumpDeadline = .distantPast
         }
 
         func holdBottomDistance() {

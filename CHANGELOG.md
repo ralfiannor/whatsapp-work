@@ -13,6 +13,8 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 - Undo for Done and Snooze, in the message that confirms them. The inbox
   lists snoozed conversations with the time they return, and **Wake** brings
   one back early.
+- Files picked for a message wait in their chat while you look at another one,
+  like the text does.
 - The inbox's clock button offers 1 hour, tomorrow at 09:00 or next week; it
   used to snooze for an hour without asking. In the inbox list `↩` opens,
   `D` marks done and `S` snoozes for an hour.
@@ -65,7 +67,9 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
   formatted text ("\*Reminder\*" instead of "Reminder").
 - Replying to the latest message, or writing a second line, no longer pushes
   that message out of sight.
-- Menu items such as New Chat bring the window back when it was closed.
+- Menu items such as New Chat, and a click on a notification, bring the window
+  back when it was closed or minimised.
+- Snoozing before nine in the morning said "tomorrow" and meant today.
 - Mention suggestions appear for names in any script, not only A–Z, and names
   starting with the typed letters come first. Completing a mention at the
   start of a line no longer joins it to the line above.

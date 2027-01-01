@@ -608,6 +608,8 @@ struct ComposerMediaSubmitOutcome: Equatable {
     let accepted: Bool
     let succeeded: Bool
     let completion: ComposerMediaSendCompletion
+    /// What went out, whichever chat is on screen by then.
+    var sentURLs: [URL] = []
 }
 
 /// Owns the complete attachment-submit lifecycle used by ComposerBar. The
@@ -680,7 +682,8 @@ final class ComposerMediaSubmitAction: ObservableObject {
         return ComposerMediaSubmitOutcome(
             accepted: true,
             succeeded: sent.count == operation.attachmentURLs.count,
-            completion: completion
+            completion: completion,
+            sentURLs: sent
         )
     }
 }
