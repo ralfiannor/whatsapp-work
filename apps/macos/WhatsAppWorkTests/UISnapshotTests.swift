@@ -179,7 +179,7 @@ final class UISnapshotTests: XCTestCase {
         }
         try await render("44-search-results", RootView().environmentObject(search), into: folder) {
             search.searchOpen = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Self.type("254700000042") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Self.type("+254700000042") }
         }
         search.searchOpen = false
         try await render("45-shortcuts", RootView().environmentObject(search), into: folder) {

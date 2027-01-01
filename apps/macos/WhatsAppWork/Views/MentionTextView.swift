@@ -209,7 +209,14 @@ struct MentionTextView: NSViewRepresentable {
                 if !mods.isDisjoint(with: [.shift, .command, .option]) { return false }
                 if !parent.onCommand(.accept) { parent.onEnter() }
                 return true
-            case #selector(NSResponder.insertTab(_:)): return parent.onCommand(.tab)
+            // Tab leaves the field: a tab character means nothing in a
+            // message, and it trapped everybody who works by keyboard.
+            case #selector(NSResponder.insertTab(_:)):
+                if !parent.onCommand(.tab) { textView.window?.selectKeyView(following: textView) }
+                return true
+            case #selector(NSResponder.insertBacktab(_:)):
+                textView.window?.selectKeyView(preceding: textView)
+                return true
             case #selector(NSResponder.moveUp(_:)): return parent.onCommand(.up)
             case #selector(NSResponder.moveDown(_:)): return parent.onCommand(.down)
             case #selector(NSResponder.cancelOperation(_:)): return parent.onCommand(.cancel)

@@ -16,8 +16,8 @@ struct SearchOverlay: View {
     @State private var hovered: Int?
     @FocusState private var focused: Bool
 
-    /// Display-order rows: a new chat, chats, contacts, messages (matches
-    /// the sections).
+    /// Display-order rows, matching the sections: chats, contacts, messages,
+    /// and a new chat with a typed number.
     enum SearchRow {
         /// A phone number was typed: digits with the country code.
         case number(String)
@@ -30,13 +30,14 @@ struct SearchOverlay: View {
         guard let res = results else { return [] }
         // Somebody with a chat is listed there; twice is noise.
         let withChat = Set(res.chats.map(\.jid))
-        var rows: [SearchRow] = []
-        if let digits = PhoneQuery.digits(in: query), !withChat.contains(digits + "@s.whatsapp.net") {
-            rows.append(.number(digits))
-        }
-        return rows + res.chats.map { .chat($0) }
+        let found: [SearchRow] = res.chats.map { .chat($0) }
             + res.contacts.filter { !withChat.contains($0.jid) }.map { .contact($0) }
             + res.messages.map { .hit($0) }
+        guard let digits = PhoneQuery.digits(in: query),
+              !withChat.contains(digits + "@s.whatsapp.net") else { return found }
+        // Return opens the first row. Digits alone may be an order number
+        // somebody is looking for; only a "+" says it is a phone.
+        return trimmedQuery.hasPrefix("+") ? [.number(digits)] + found : found + [.number(digits)]
     }
 
     var body: some View {

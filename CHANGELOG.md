@@ -61,7 +61,14 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 - A transcript or member list that failed to load stayed empty or kept
   spinning. It now says so and offers **Try Again**.
 - Search results showed a message's asterisks and links as formatting.
-- Mention suggestions appear for names in any script, not only A–Z.
+- Mention suggestions appear for names in any script, not only A–Z, and names
+  starting with the typed letters come first. Completing a mention at the
+  start of a line no longer joins it to the line above.
+- `Tab` leaves the composer. It used to type a tab character, with no way out
+  by keyboard.
+- `⌘F` in a note searches that note.
+- A message still being sent, or a deleted one, no longer offers actions that
+  can only fail.
 - Error messages no longer start with an internal code.
 - Messages without text had an empty line above their picture or file, and
   the receipt marks of a full line wrapped onto a line of their own.
