@@ -54,3 +54,23 @@ func TestSearchMatchesOlderChats(t *testing.T) {
 		t.Fatalf("search over all chats missed the older target chat; got %d chats", len(res.Chats))
 	}
 }
+
+// Names are stored under the phone and the LID form of a person; the hit
+// under the LID opened an empty second conversation.
+func TestSearchListsAPersonOnce(t *testing.T) {
+	a, _, _, st := newTestApp(t)
+	ctx := context.Background()
+	if _, err := st.UpsertContacts(ctx, []core.Contact{
+		{JID: alice, FullName: "Sample Contact"},
+		{JID: "999000111222333@lid", FullName: "Sample Contact"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.Search(ctx, "sample", 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Contacts) != 1 || res.Contacts[0].JID != alice {
+		t.Fatalf("contacts = %+v, want only %s", res.Contacts, alice)
+	}
+}

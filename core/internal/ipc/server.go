@@ -393,7 +393,9 @@ func (s *Server) handleReact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if err := s.api.React(r.Context(), rowID, body.Emoji); err != nil {
+	ctx, cancel := detached(r, callLimit)
+	defer cancel()
+	if err := s.api.React(ctx, rowID, body.Emoji); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "no such message")
 			return
@@ -411,7 +413,9 @@ func (s *Server) handleMsgDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "bad message id")
 		return
 	}
-	if err := s.api.DeleteMessage(r.Context(), rowID); err != nil {
+	ctx, cancel := detached(r, callLimit)
+	defer cancel()
+	if err := s.api.DeleteMessage(ctx, rowID); err != nil {
 		switch {
 		case errors.Is(err, storage.ErrNotFound):
 			writeErr(w, http.StatusNotFound, "not_found", "message not found")
@@ -605,7 +609,9 @@ func (s *Server) handleChatMute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.writeChatSettingResult(w, s.api.SetChatMute(r.Context(), r.PathValue("jid"), until))
+	ctx, cancel := detached(r, callLimit)
+	defer cancel()
+	s.writeChatSettingResult(w, s.api.SetChatMute(ctx, r.PathValue("jid"), until))
 }
 
 func (s *Server) handleChatPin(w http.ResponseWriter, r *http.Request) {
@@ -616,7 +622,9 @@ func (s *Server) handleChatPin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	s.writeChatSettingResult(w, s.api.SetChatPinned(r.Context(), r.PathValue("jid"), body.Pinned))
+	ctx, cancel := detached(r, callLimit)
+	defer cancel()
+	s.writeChatSettingResult(w, s.api.SetChatPinned(ctx, r.PathValue("jid"), body.Pinned))
 }
 
 func (s *Server) writeChatSettingResult(w http.ResponseWriter, err error) {

@@ -426,9 +426,10 @@ const doneRecentLimit = 20
 
 // SetChatDone completes (or reopens) EVERY pending inbox item of a
 // conversation in one write — the bulk action behind a conversation-level
-// Done. Only inbox-eligible live incoming content rows are touched (a
-// reopen must not turn group chatter into hidden pending rows); done stamps done_at so
-// the audit section can order by completion.
+// Done. Only messages that have a state row are touched: a work group holds
+// old messages that never were in the inbox, and a Done that stamped those
+// would let Undo put hundreds of them there. done stamps done_at so the
+// audit section can order by completion.
 func (s *Store) SetChatDone(ctx context.Context, jid string, done bool) error {
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
@@ -457,13 +458,13 @@ func (s *Store) SetChatDone(ctx context.Context, jid string, done bool) error {
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO local_message_state (message_id, done, done_at, snoozed_until, starred, priority)
-		SELECT m.id, ?, ?, NULL, COALESCE(ls.starred, 0), 0
+		SELECT m.id, ?, ?, NULL, ls.starred, 0
 		FROM messages m
 		JOIN chats c ON c.jid = m.chat_jid
-		LEFT JOIN local_message_state ls ON ls.message_id = m.id
+		JOIN local_message_state ls ON ls.message_id = m.id
 		WHERE m.chat_jid = ? AND m.from_me = 0 AND m.source = 'live'
 		  AND m.revoked = 0 AND m.kind != 'system' AND `+inboxEligible+`
-		  AND COALESCE(ls.done, 0) != ?
+		  AND ls.done != ?
 		ON CONFLICT (message_id) DO UPDATE SET
 			done = excluded.done,
 			done_at = excluded.done_at,

@@ -83,6 +83,12 @@ type App struct {
 
 	pinMu sync.Mutex // the pin limit is checked and used up in one step
 
+	// Set by Run, used by Stop.
+	cancelRun    context.CancelFunc
+	cancelIngest context.CancelFunc
+	ingestDone   chan struct{} // closed when the ingest loop has ended
+	draining     atomic.Bool   // store what is queued before the loop ends
+
 	runCtx context.Context // canceled when Run's ctx dies; used by delayed workers
 
 	messagesIngested atomic.Uint64
@@ -180,6 +186,9 @@ var (
 // table refills organically from live traffic; old rows get rewritten as the
 // mapping grows). Returns immediately; loops exit when ctx is cancelled.
 func (a *App) Run(ctx context.Context) error {
+	ctx, a.cancelRun = context.WithCancel(ctx)
+	ingestCtx, cancelIngest := context.WithCancel(context.WithoutCancel(ctx))
+	a.cancelIngest = cancelIngest
 	a.runCtx = ctx
 	// Self-heal unread counters (Unread/Mentions filters read them); live
 	// ingest maintains them in between.
@@ -187,7 +196,12 @@ func (a *App) Run(ctx context.Context) error {
 		a.log.Warn("app: unread counter recompute", "err", err)
 	}
 	a.armSnoozeWake()
-	go a.loop(ctx)
+	a.ingestDone = make(chan struct{})
+	go func() {
+		defer close(a.ingestDone)
+		defer cancelIngest()
+		a.loop(ctx, ingestCtx)
+	}()
 	go func() {
 		t := time.NewTicker(60 * time.Second)
 		defer t.Stop()
@@ -253,17 +267,45 @@ func (a *App) markNamesPending() {
 	a.namesPending.Store(true)
 }
 
-func (a *App) loop(ctx context.Context) {
+// Stop ends Run after storing what was already received, for at most limit.
+// WhatsApp has its acknowledgement for those events and sends none of them
+// again. Disconnect first, or the queue keeps filling.
+func (a *App) Stop(limit time.Duration) {
+	a.draining.Store(true)
+	a.cancelRun()
+	select {
+	case <-a.ingestDone:
+	case <-time.After(limit):
+		a.log.Warn("app: stopped before every received event was stored", "queued", len(a.wa.Events()))
+		a.cancelIngest()
+		<-a.ingestDone
+	}
+}
+
+// loop feeds ingest until ctx ends, and after a Stop until the queue is
+// empty. Events are stored under ingestCtx, which outlives ctx: the one in
+// work is finished either way.
+func (a *App) loop(ctx, ingestCtx context.Context) {
 	src := a.wa.Events()
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			return
 		case ev, ok := <-src:
 			if !ok {
 				return
 			}
-			a.ingest(ctx, ev)
+			a.ingest(ingestCtx, ev)
+		}
+	}
+	for a.draining.Load() && ingestCtx.Err() == nil {
+		select {
+		case ev, ok := <-src:
+			if !ok {
+				return
+			}
+			a.ingest(ingestCtx, ev)
+		default:
+			return
 		}
 	}
 }
@@ -365,6 +407,10 @@ func (a *App) ingest(ctx context.Context, ev core.RawEvent) {
 		}
 	case core.EventPairSuccess:
 		a.signedOut = false
+		// From here on the data belongs to a session again.
+		if err := a.store.SetWipePending(ctx, false); err != nil {
+			a.ingestError("clear wipe mark", err)
+		}
 		if prev, err := a.store.LastAccount(ctx); err != nil {
 			a.ingestError("last account", err)
 		} else if prev != "" && bareJID(prev) != bareJID(e.JID) {
@@ -1131,7 +1177,15 @@ func (a *App) StartLink(ctx context.Context) error {
 
 // Logout removes the WhatsApp session and wipes local conversation data.
 func (a *App) Logout(ctx context.Context) error {
+	marks := context.WithoutCancel(ctx) // whoever asked may be gone already
+	if err := a.store.SetWipePending(marks, true); err != nil {
+		return err
+	}
 	if err := a.wa.Logout(ctx); err != nil {
+		// Still linked: this data stays.
+		if e := a.store.SetWipePending(marks, false); e != nil {
+			a.log.Warn("app: withdraw wipe", "err", e)
+		}
 		return err
 	}
 	// The session is gone: finish the wipe even if the caller gave up.
@@ -1139,11 +1193,30 @@ func (a *App) Logout(ctx context.Context) error {
 	a.ingestMu.Lock()
 	defer a.ingestMu.Unlock()
 	a.signedOut = true
-	if err := a.wipeAccount(ctx); err != nil {
+	err := a.wipeAccount(ctx)
+	// Also when the wipe failed: the session is gone, and the mark set above
+	// has the next start try again.
+	a.setState(core.EventConnState{State: core.StateLoggedOut, Reason: "logout"})
+	if err != nil {
 		return fmt.Errorf("app: wipe after logout: %w", err)
 	}
-	a.setState(core.EventConnState{State: core.StateLoggedOut, Reason: "logout"})
 	return nil
+}
+
+// FinishPendingWipe completes a logout whose wipe was cut short by a quit or
+// a crash. Call it before serving, with the media service set.
+func (a *App) FinishPendingWipe(ctx context.Context) error {
+	pending, err := a.store.WipePending(ctx)
+	if err != nil || !pending {
+		return err
+	}
+	if a.wa.LoggedIn() {
+		return a.store.SetWipePending(ctx, false) // the session was never removed
+	}
+	a.log.Info("app: finishing the wipe of an earlier logout")
+	a.ingestMu.Lock()
+	defer a.ingestMu.Unlock()
+	return a.wipeAccount(ctx)
 }
 
 // wipeAccount deletes one account's local data. Caller holds ingestMu.
@@ -1511,7 +1584,7 @@ func (a *App) Search(ctx context.Context, q string, limit int) (core.SearchResul
 	if err != nil {
 		a.log.Warn("app: search contacts degraded", "err", err)
 	} else {
-		res.Contacts = append(res.Contacts, contacts...)
+		res.Contacts = append(res.Contacts, a.onePerPerson(ctx, contacts)...)
 	}
 	// Chat-name matching scans the whole chats table (LIKE over display
 	// name; ListChats clamps limits, so this is a dedicated store method).
@@ -1526,6 +1599,25 @@ func (a *App) Search(ctx context.Context, q string, limit int) (core.SearchResul
 		res.Chats = append(res.Chats, chats...)
 	}
 	return res, nil
+}
+
+// onePerPerson folds the LID row of a person into the phone row. Names are
+// kept under both forms, and a search result under the LID opened an empty
+// second conversation.
+func (a *App) onePerPerson(ctx context.Context, contacts []core.Contact) []core.Contact {
+	phones := a.wa.ResolveLIDs(ctx)
+	seen := make(map[string]bool, len(contacts))
+	out := contacts[:0]
+	for _, c := range contacts {
+		if pn := phones[c.JID]; pn != "" {
+			c.JID = pn
+		}
+		if !seen[c.JID] {
+			seen[c.JID] = true
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // Contacts lists/searches contacts.

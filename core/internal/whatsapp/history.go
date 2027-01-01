@@ -101,7 +101,7 @@ func ConvertHistory(myJIDs []string, data *waHistorySync.HistorySync, parse webM
 			}
 			batch.Items = append(batch.Items, inc)
 			batch.Items = append(batch.Items, historyReactions(web, inc, chatKey, myJIDs, lidToPN)...)
-			if pn := msgEvt.Info.PushName; pn != "" && !inc.Message.FromMe && !own[inc.Message.SenderJID] {
+			if pn := pushName(msgEvt.Info.PushName); pn != "" && !inc.Message.FromMe && !own[inc.Message.SenderJID] {
 				pushByJID[inc.Message.SenderJID] = pn
 			}
 		}
@@ -111,7 +111,7 @@ func ConvertHistory(myJIDs []string, data *waHistorySync.HistorySync, parse webM
 	// The top-level list is the server's curated view; it wins on conflict
 	// with per-message snapshots.
 	for _, p := range data.GetPushnames() {
-		if p.GetPushname() == "" {
+		if pushName(p.GetPushname()) == "" {
 			continue
 		}
 		if jid, err := types.ParseJID(p.GetID()); err == nil && !jid.IsEmpty() {

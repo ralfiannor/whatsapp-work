@@ -347,3 +347,71 @@ func TestSentMessageIsStoredWithoutCaller(t *testing.T) {
 		t.Fatal("message is on the wire but not in the transcript")
 	}
 }
+
+// A logout whose wipe was cut short is finished at the next start; one that
+// never took place leaves the data alone.
+func TestUnfinishedLogout(t *testing.T) {
+	ctx := context.Background()
+	start := func(t *testing.T, loggedIn bool) bool {
+		a, fw, d, st := newTestApp(t)
+		sub := subscribe(t, d, 64)
+		fw.push(liveText("m1", alice, alice, "hi", 1700000100))
+		waitFor(t, sub, "chat.updated")
+		if err := st.SetWipePending(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		fw.loggedIn = loggedIn
+		if err := a.FinishPendingWipe(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if pending, err := st.WipePending(ctx); pending || err != nil {
+			t.Fatalf("still pending: %v, %v", pending, err)
+		}
+		c, _ := st.GetChat(ctx, alice)
+		return c != nil
+	}
+	if start(t, false) {
+		t.Error("session gone: the chat survived the start")
+	}
+	if !start(t, true) {
+		t.Error("session still there: the chat was wiped")
+	}
+
+	a, fw, _, st := newTestApp(t)
+	fw.logoutErr = errors.New("no connection")
+	if err := a.Logout(ctx); err == nil {
+		t.Fatal("a failed logout was reported as done")
+	}
+	if pending, err := st.WipePending(ctx); pending || err != nil {
+		t.Fatalf("after a failed logout: pending %v, %v", pending, err)
+	}
+}
+
+// Data of an account linked after an unfinished wipe is not the data that
+// wipe was for.
+func TestPairingWithdrawsTheWipe(t *testing.T) {
+	_, fw, d, st := newTestApp(t)
+	sub := subscribe(t, d, 64)
+	if err := st.SetWipePending(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	fw.push(core.EventPairSuccess{JID: me})
+	settle(t, fw, sub)
+	if pending, err := st.WipePending(context.Background()); pending || err != nil {
+		t.Fatalf("pending %v, %v", pending, err)
+	}
+}
+
+// WhatsApp has its acknowledgement for everything in the queue and does not
+// send it again.
+func TestStopStoresTheQueue(t *testing.T) {
+	a, fw, _, st := newTestApp(t)
+	const n = 60
+	for i := range n {
+		fw.push(liveText(fmt.Sprintf("m%d", i), alice, alice, "hi", 1700000100+int64(i)))
+	}
+	a.Stop(5 * time.Second)
+	if msgs, err := st.ListMessages(context.Background(), alice, 0, 0, 100); err != nil || len(msgs) != n {
+		t.Fatalf("stored %d of %d messages, %v", len(msgs), n, err)
+	}
+}

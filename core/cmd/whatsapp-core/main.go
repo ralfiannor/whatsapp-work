@@ -98,7 +98,7 @@ func run(dataDir string, mediaCacheMB int, logger *slog.Logger) error {
 	defer stop()
 
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return fmt.Errorf("data dir: %w", err)
+		return fmt.Errorf("%w: data dir: %v", errStorage, err)
 	}
 	release, err := acquireLock(filepath.Join(dataDir, "core.lock"))
 	if err != nil {
@@ -119,7 +119,9 @@ func run(dataDir string, mediaCacheMB int, logger *slog.Logger) error {
 
 	disp := events.NewDispatcher()
 	application := app.New(logger, st, wa, disp)
-	if err := application.Run(ctx); err != nil {
+	// Not the signal's context: what WhatsApp delivers until the connection
+	// is closed below still has to be stored.
+	if err := application.Run(context.WithoutCancel(ctx)); err != nil {
 		return err
 	}
 
@@ -132,6 +134,9 @@ func run(dataDir string, mediaCacheMB int, logger *slog.Logger) error {
 	defer mediaMgr.Close()
 	mediaMgr.SetLogger(logger)
 	application.SetMediaService(mediaMgr)
+	if err := application.FinishPendingWipe(ctx); err != nil {
+		logger.Error("unfinished wipe", "err", err) // tried again at the next start
+	}
 	mediaMgr.EvictLRU(ctx) // reconcile the on-disk cache with the cap after restarts
 
 	// QR codes also render in the terminal (stderr) for CLI smoke tests.
@@ -179,12 +184,15 @@ func run(dataDir string, mediaCacheMB int, logger *slog.Logger) error {
 		}
 	}
 
-	// Downloads first: Shutdown waits for the requests that wait for them.
+	// The app waits 6 s before it kills this process; the limits below leave
+	// room in that. Downloads first: Shutdown waits for the requests that wait
+	// for them. Then the sends under way, which need the connection.
 	_ = mediaMgr.Close()
-	shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
 	_ = srv.Shutdown(shCtx)
 	wa.Disconnect()
+	application.Stop(1500 * time.Millisecond)
 	_ = st.Close()
 	return nil
 }
@@ -193,7 +201,7 @@ func run(dataDir string, mediaCacheMB int, logger *slog.Logger) error {
 func acquireLock(path string) (func(), error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("lock file: %w", err)
+		return nil, fmt.Errorf("%w: lock file: %v", errStorage, err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()

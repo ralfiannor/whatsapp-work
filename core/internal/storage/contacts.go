@@ -172,26 +172,6 @@ func (s *Store) GetGroupMembers(ctx context.Context, groupJID string) ([]core.Gr
 	return out, rows.Err()
 }
 
-// Wipe deletes all domain data (logout). Session data lives in a separate DB
-// managed by the adapter.
-func (s *Store) Wipe(ctx context.Context) error {
-	tx, err := s.w.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("storage: wipe begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	for _, table := range []string{
-		"reactions", "media", "local_message_state", "messages", "messages_fts",
-		"group_participants", "chats", "contacts", "accounts", "app_settings",
-	} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table); err != nil {
-			return fmt.Errorf("storage: wipe %s: %w", table, err)
-		}
-	}
-	return tx.Commit()
-}
-
-
 // escapeLike neutralizes LIKE wildcards in user input so "%"/"_" match
 // literally instead of broadening the search.
 func escapeLike(q string) string {
