@@ -257,6 +257,7 @@ type InboxItem struct {
 	ChatName   string `json:"chat_name"`
 	SenderJID  string `json:"sender_jid"`
 	Timestamp  int64  `json:"timestamp"`
+	Kind       string `json:"kind"`
 	Text       string `json:"text"`
 	HasMention bool   `json:"has_mention"`
 	Starred    bool   `json:"starred"`

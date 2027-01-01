@@ -413,6 +413,7 @@ func (s *Store) fillDoneRecent(ctx context.Context, out *core.Inbox, nowTS int64
 			&it.SenderJID, &it.Timestamp, &kind, &it.Text, &it.HasMention, &starred); err != nil {
 			return err
 		}
+		it.Kind = kind
 		it.Starred = starred != 0
 		out.DoneRecent = append(out.DoneRecent, it)
 	}
