@@ -90,6 +90,40 @@ final class WhatsAppTextTests: XCTestCase {
         XCTAssertEqual(line(caption: "quote.pdf"), "")
     }
 
+    func testMarksStayOnTheLineOfTheLastWord() {
+        var row = Message(id: 1, message_id: "m1", chat_jid: "254700000001@s.whatsapp.net",
+                          sender_jid: "254700000099@s.whatsapp.net", from_me: true, timestamp: 1,
+                          kind: "text", text: "On it", has_mention: false, receipt_status: "delivered",
+                          revoked: false)
+        row.starred = true
+        row.done = true
+        let line = String(IRCLineText.render(message: row, ownPart: "").characters)
+        XCTAssertEqual(line, "On it\u{00A0}\u{00A0}★\u{00A0}\u{00A0}✓\u{00A0}done\u{00A0}\u{00A0}✓✓")
+    }
+
+    func testBarePhotoHasNoTextLine() {
+        var row = Message(id: 1, message_id: "m1", chat_jid: "254700000001@s.whatsapp.net",
+                          sender_jid: "254700000001@s.whatsapp.net", from_me: false, timestamp: 1,
+                          kind: "image", text: nil, has_mention: false, receipt_status: nil, revoked: false)
+        XCTAssertFalse(IRCLineText.hasText(row))
+        XCTAssertFalse(IRCLineText.hasMarks(row))
+        row.starred = true
+        XCTAssertTrue(IRCLineText.hasMarks(row))
+        row.text = "the new office"
+        XCTAssertTrue(IRCLineText.hasText(row))
+        row.text = nil
+        row.revoked = true
+        XCTAssertTrue(IRCLineText.hasText(row), "a deleted photo still says so")
+    }
+
+    func testPreviewsDropTheMarksAndNothingElse() {
+        XCTAssertEqual(plainWhatsAppText("*Reminder:* run `cleanup_jobs` _*today*_"),
+                       "Reminder: run cleanup_jobs today")
+        for literal in ["2 * 3 * 4", "snake_case_name", "https://example.com/a_b_c", "*cut off prev", "plain"] {
+            XCTAssertEqual(plainWhatsAppText(literal), literal)
+        }
+    }
+
     func testFormatsCombine() {
         XCTAssertEqual(styledWhatsAppRuns("a *b _c ~d~_* `*e*`"), [
             WARun(text: "a ", style: []), WARun(text: "b ", style: .bold),

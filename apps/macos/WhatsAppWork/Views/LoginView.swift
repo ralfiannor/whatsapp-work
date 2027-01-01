@@ -6,47 +6,29 @@ struct LoginView: View {
     @EnvironmentObject var state: AppState
 
     var body: some View {
-        VStack(spacing: 24) {
-            Image(systemName: "bubble.left.and.bubble.right.fill")
-                .font(.system(size: 44))
-                .foregroundStyle(.green)
-
-            Text("WhatsApp Work")
-                .font(.title.bold())
+        VStack(spacing: 22) {
+            VStack(spacing: 10) {
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.green)
+                    .accessibilityHidden(true)
+                Text("WhatsApp Work")
+                    .font(.title.bold())
+            }
 
             if let qr = state.qrCode {
-                QRView(string: qr)
-                    .id(qr) // codes rotate; force a fresh view per code so it re-renders
-                    .frame(width: 240, height: 240)
-                    .padding(16)
-                    .background(Color.white)
-                    .cornerRadius(8)
-                    .accessibilityLabel("QR code for linking this Mac")
-                Text("WhatsApp → Settings → Linked Devices → Scan")
-                    .font(.callout).foregroundStyle(.secondary)
+                linking(qr)
+            } else if state.connectionState == "logged_out" {
+                loggedOut
             } else {
-                ProgressView()
-                Text(state.connectionState == "linking" ? "Requesting QR…" : "Connecting…")
-                    .font(.callout).foregroundStyle(.secondary)
-                if state.connectionState == "logged_out" {
-                    Button("Link with QR") { Task { await state.startLogin() } }
-                        .buttonStyle(.borderedProminent)
-                }
-                if state.connectionState != "linking" {
-                    // Escape hatch for a session that cannot connect:
-                    // logging out wipes it. Showing it only while
-                    // "connected" hid it exactly when it is needed most.
-                    Button("Log Out…") { state.confirmingLogout = true }
-                        .buttonStyle(.bordered)
-                        .help("Unlink this device and wipe local data")
-                }
+                waiting
             }
 
             if let p = state.syncProgress {
                 ProgressView(value: min(max(p, 0), 100), total: 100) {
-                    Text("Syncing history… \(Int(p))%")
+                    Text("Syncing your history… \(Int(p))%")
                 }
-                    .frame(width: 240)
+                .frame(width: 260)
             }
         }
         .padding(40)
@@ -54,6 +36,68 @@ struct LoginView: View {
         .task {
             if state.qrCode == nil && state.connectionState == "logged_out" {
                 await state.startLogin()
+            }
+        }
+    }
+
+    private func linking(_ qr: String) -> some View {
+        HStack(alignment: .center, spacing: 32) {
+            QRView(string: qr)
+                .id(qr) // codes rotate; force a fresh view per code so it re-renders
+                .frame(width: 232, height: 232)
+                .padding(16)
+                .background(Color.white)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .accessibilityLabel("QR code for linking this Mac")
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Link this Mac to your phone").font(.title3.bold())
+                step(1, "Open WhatsApp on your phone.")
+                step(2, "iPhone: Settings ▸ Linked Devices.\nAndroid: ⋮ menu ▸ Linked devices.")
+                step(3, "Tap Link a Device and point the phone at this code.")
+                Text("The code renews by itself. Your messages stay on this Mac and your phone.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(width: 320, alignment: .leading)
+        }
+    }
+
+    private func step(_ number: Int, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("\(number)")
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(.quaternary))
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var loggedOut: some View {
+        VStack(spacing: 12) {
+            Text("Read and answer WhatsApp from your Mac. Your phone stays the main device.")
+                .font(.callout).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("Link with QR Code") { Task { await state.startLogin() } }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+        }
+        .frame(maxWidth: 360)
+    }
+
+    private var waiting: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text(state.connectionState == "linking" ? "Requesting a QR code…" : "Connecting to WhatsApp…")
+                .font(.callout).foregroundStyle(.secondary)
+            if state.connectionState != "linking" {
+                // Escape hatch for a session that cannot connect: logging
+                // out wipes it. Showing it only while "connected" hid it
+                // exactly when it is needed most.
+                Button("Log Out…") { state.confirmingLogout = true }
+                    .buttonStyle(.bordered)
+                    .help("Unlink this Mac and delete its local data")
             }
         }
     }

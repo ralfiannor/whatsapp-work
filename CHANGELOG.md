@@ -8,11 +8,85 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 
 ## [Unreleased]
 
+### Added
+
+- Undo for Done and Snooze, in the message that confirms them. The inbox
+  lists snoozed conversations with the time they return, and **Wake** brings
+  one back early.
+- Files picked for a message wait in their chat while you look at another one,
+  like the text does.
+- The inbox's clock button offers 1 hour, until 09:00 or next week; it
+  used to snooze for an hour without asking. In the inbox list `↩` opens,
+  `D` marks done and `S` snoozes for an hour.
+- Search finds an unfinished last word from three letters on ("deplo" finds
+  "deployment"). A phone number with its country code starts a new chat.
+- A **Chat** menu with everything a chat's context menu has, a sheet of all
+  keyboard shortcuts (`⌘/`), text size with `⌘+` `⌘−` `⌘0`, next and previous
+  chat with `⌥⌘↓` `⌥⌘↑`, and group members or contact info with `⇧⌘M`.
+- Settings for text size, spacing, the member panel, Focus Mode, wa.me links
+  and updates.
+- Contact info beside a direct chat: click the nick or the button in the
+  header.
+- Reactions show whether one is yours and, on hover, who gave them. There are
+  two more to pick from (🙏 😮).
+- The jump-to-latest button counts messages that arrived below. Hover a
+  message's time for the full date.
+- An emoji button in the composer, and a filter in the member panel of groups
+  with more than 20 people.
+
+### Changed
+
+- Nick colors are brighter: every one now has a contrast of at least 4.5:1 on
+  the transcript and the sidebar (before: 2.6 to 4.8).
+- Times are 24-hour everywhere. Lists say "Yesterday" and the weekday for the
+  last week, and dates from another year include it.
+- Photos and stickers that are already on this Mac show without a click, in
+  space reserved for them. Nothing new is downloaded without asking.
+- `⇧↩` starts a new line in the composer; it used to send. `↑` `↓` choose a
+  mention suggestion, `Esc` cancels a reply, and the composer follows the
+  transcript's text size.
+- `↩` in search opens the first result.
+- `⌘N` starts a new chat. It used to open a second window on the same
+  conversation.
+- The raw JID and LID moved from the chat header into its menu.
+- In a narrow window the member panel opens as a popover, so the messages
+  keep their width.
+- Connection trouble is shown at the bottom of the sidebar, where it covers
+  nothing; confirmations appear above the composer, not over it.
+
+### Fixed
+
+- On a Mac in light mode, search, alerts, menus and Settings were light over
+  the dark window.
+- A chat hidden by the Unread or Mentions filter showed its number instead of
+  its name in the header.
+- A transcript or member list that failed to load stayed empty or kept
+  spinning. It now says so and offers **Try Again**.
+- Search results showed a message's asterisks and links as formatting.
+- Chat rows, quotes, the inbox and notifications showed the marks of
+  formatted text ("\*Reminder\*" instead of "Reminder").
+- Replying to the latest message, or writing a second line, no longer pushes
+  that message out of sight.
+- Menu items such as New Chat, and a click on a notification, bring the window
+  back when it was closed or minimised.
+- Snoozing before nine in the morning said "tomorrow" and meant today. The
+  choice now reads "Until 09:00", and the confirmation names the day.
+- Mention suggestions appear for names in any script, not only A–Z, and names
+  starting with the typed letters come first. Completing a mention at the
+  start of a line no longer joins it to the line above.
+- `Tab` leaves the composer. It used to type a tab character, with no way out
+  by keyboard.
+- `⌘F` in a note searches that note.
+- A message still being sent, or a deleted one, no longer offers actions that
+  can only fail.
+- Error messages no longer start with an internal code.
+- Messages without text had an empty line above their picture or file, and
+  the receipt marks of a full line wrapped onto a line of their own.
+
 ### Planned
 
-- Appearance preferences (themes, typography) and adaptive member panel.
-- Accessibility pass (VoiceOver, contrast) and the pending manual
-  validation checklist.
+- Appearance themes.
+- A manual VoiceOver pass and the pending validation checklist.
 - UI performance baseline on a live account (Instruments: cold start,
   chat switch, scroll) — the gate before further visual changes.
 - Archive wiring (column exists, no UI yet).

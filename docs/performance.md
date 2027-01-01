@@ -874,3 +874,46 @@ at most four times per second while a burst lasts. A backlog of 600 events
 (300 messages in 40 chats, 950 chats loaded) is one turn instead of 600, and
 0.10 s instead of 0.48 s of model work
 (`testMessageBacklogIsAppliedInFewTurns`, debug build, no views attached).
+
+## Transcript rendering, UI pass — 2027-01-01
+
+Machine: GitHub `macos-15` runner (arm64), debug build, fictional data.
+`testMeasureTranscript` hosts the real window and times the main thread from a
+state change until the List has laid out and drawn; the figure is the median
+of 12 rounds (60 for the appended row). It is for comparing two revisions, not
+for the latency a user sees on a 2018-class Mac, which was not measured.
+
+| Revision | Open 200 rows | Append 1 row | Fixed text layout |
+|---|---:|---:|---:|
+| `d1389f7`, before the pass | 245 ms | 66 ms | not recorded |
+| `544cdc0`, first run | 520 ms | 109 ms | not recorded |
+| `544cdc0`, run again | 228 ms | 58 ms | not recorded |
+| `58e23d1` | 205 ms | 55 ms | 15.2 ms |
+| `db349f5` | 195 ms | 60 ms | 15.9 ms |
+| `54f23eb` | 168 ms | 51 ms | 15.5 ms |
+| `386a5b3` | 236 ms | 65 ms | 22.8 ms |
+| `5bac087`, end of the pass | 236 ms | 65 ms | 20.8 ms |
+
+- **No regression**, and no claim of a gain: runners differ up to twofold, as
+  the two runs of the same commit show. Since then the test also times a fixed
+  text layout on the same machine. Compare two runs by their ratio to it.
+- Photos in a transcript load their local preview when the row appears. That
+  reads the file on disk and never downloads (`MediaLoadTests`).
+
+## Search while typing — 2027-01-01
+
+Machine: Linux, 4 cores, Go 1.26.12. 150,000 synthetic messages, median of 7
+runs of `SearchMessages` with a last word of three letters, which matches as
+a prefix. Ranking visits every match, so the cost follows their number, not
+the 25 results:
+
+| Messages that match | Time |
+|---|---:|
+| 1% (`dep`) | 7 ms |
+| 10% (`wee`) | 59 ms |
+| all of them (`mes`) | 605 ms |
+
+The budget is 100 ms, so a beginning shared by more than about a sixth of all
+messages exceeds it. Typing on now cancels the running query: the same
+605 ms search returned 21 ms after it started when cancelled at 20 ms, so it
+no longer delays the next one. Not measured on a real account.

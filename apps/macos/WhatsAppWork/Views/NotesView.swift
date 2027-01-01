@@ -10,7 +10,7 @@ struct NotesChatListRow: View {
 
     var body: some View {
         let latest = notes.notes.first
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
                 Image(systemName: "note.text")
                     .font(.system(size: 11))
@@ -31,12 +31,12 @@ struct NotesChatListRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
-                Text(ChatRow.timeString(Int64(latest?.updatedAt.timeIntervalSince1970 ?? 0)))
+                Text(DisplayDate.list(Int64(latest?.updatedAt.timeIntervalSince1970 ?? 0)))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, 1)
+        .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Notes, \(notes.notes.count) local notes")
     }
@@ -116,7 +116,7 @@ struct NotesView: View {
         if let id = notes.selectedID, let note = notes.note(id) {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Text(note.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                    Text("Edited \(DisplayDate.full(Int64(note.updatedAt.timeIntervalSince1970)))")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -214,7 +214,7 @@ struct NoteListRow: View, Equatable {
                 .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                 .lineLimit(1)
             HStack(spacing: 6) {
-                Text(ChatRow.timeString(Int64(note.updatedAt.timeIntervalSince1970)))
+                Text(DisplayDate.list(Int64(note.updatedAt.timeIntervalSince1970)))
                 Text(NoteMarkdown.preview(of: note.body))
                     .lineLimit(1)
             }
@@ -296,6 +296,14 @@ struct NoteEditor: NSViewRepresentable {
 /// The app replaces the Edit menu's pasteboard group (custom ⌘V routing),
 /// which drops Select All — handle ⌘A here, as ComposerTextView does.
 final class NoteTextView: NSTextView {
+    /// ⌘F while writing searches this note (WhatsAppWorkApp routes it here);
+    /// the app has no Find menu that would do it.
+    func showFindBar() {
+        let action = NSMenuItem()
+        action.tag = NSTextFinder.Action.showFindInterface.rawValue
+        performTextFinderAction(action)
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if window?.firstResponder == self, mods == .command,

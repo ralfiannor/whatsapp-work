@@ -27,6 +27,33 @@ final class MediaLoadTests: XCTestCase {
         XCTAssertFalse(state.mediaPreviews.loading.contains(7))
     }
 
+    /// A picture this Mac has shows without a click, and only from the local
+    /// file: when that is gone, nothing is downloaded behind the user's back.
+    @MainActor
+    func testLocalPreviewShowsTheFileAndNeverDownloads() async throws {
+        let chat = "120363000000000001@g.us"
+        MediaRouteURLProtocol.routes = [
+            "GET /media/8/file": try Self.pngBytes(),
+            "POST /media/9/download": try Self.messageEnvelope(
+                Self.imageMessage(id: 9, chat: chat, state: "downloaded")),
+        ]
+        defer { MediaRouteURLProtocol.routes = [:] }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MediaRouteURLProtocol.self]
+        let api = APIClient(base: try XCTUnwrap(URL(string: "http://127.0.0.1:43124")),
+                            token: "media-test", sessionConfiguration: configuration)
+        let state = AppState(runtimeClient: AppRuntimeClient(api: api))
+        state.selectedChat = chat
+
+        await state.showLocalPreview(Self.imageMessage(id: 8, chat: chat, state: "downloaded"))
+        await state.showLocalPreview(Self.imageMessage(id: 9, chat: chat, state: "downloaded"))
+        await state.showLocalPreview(Self.imageMessage(id: 10, chat: chat, state: "not_downloaded"))
+
+        XCTAssertNotNil(state.mediaPreviews.images[8])
+        XCTAssertEqual(state.mediaPreviews.missing, [9], "back to the click-to-load button")
+        XCTAssertNil(state.mediaPreviews.images[9])
+    }
+
     private static func imageMessage(id: Int64, chat: String, state: String) -> Message {
         Message(id: id, message_id: "media-\(id)", chat_jid: chat,
                 sender_jid: "6285000000001@s.whatsapp.net", from_me: false,

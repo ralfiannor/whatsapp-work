@@ -4631,6 +4631,8 @@ final class RuntimeStateRegressionTests: XCTestCase {
         state.chats = [runtimeChat(lid)]
         state.selectedChat = lid
         state.draftStore[lid] = "half a sentence"
+        let file = URL(fileURLWithPath: "/tmp/report.pdf")
+        state.stagedFiles[lid] = [file]
 
         endpoints.emitEvent(.chatRemoved(lid, mergedInto: phone))
         endpoints.emitEvent(.chatUpdated(runtimeChat(phone)))
@@ -4639,6 +4641,69 @@ final class RuntimeStateRegressionTests: XCTestCase {
         XCTAssertEqual(state.selectedChat, phone)
         XCTAssertEqual(state.draftStore[phone], "half a sentence")
         XCTAssertNil(state.draftStore[lid])
+        XCTAssertEqual(state.stagedFiles, [phone: [file]])
+    }
+
+    /// The composer may be gone, or another one there, when a send ends. What
+    /// went out must not be offered again, and the rest must still be there.
+    func testStagedFilesAreSettledWithoutTheComposerThatSentThem() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let gate = AttachmentLoadGate()
+        let chat = "254700000001@s.whatsapp.net"
+        let first = URL(fileURLWithPath: "/first.png"), missing = URL(fileURLWithPath: "/missing.png")
+        let state = AppState(runtimeClient: client, attachmentLoad: { url, maxBytes in
+            if url == missing { throw AttachmentReadError.unreadable }
+            return try await gate.load(url: url, maxBytes: maxBytes)
+        })
+        state.selectedChat = chat
+        state.stagedFiles[chat] = [first, missing]
+        state.draftStore[chat] = "caption"
+        let send = Task {
+            await state.sendStagedFiles(in: chat, draft: "caption", caption: "caption", visibleDraft: { "caption" })
+        }
+        await gate.waitUntilStarted()
+
+        state.selectedChat = nil
+        state.selectedChat = chat
+        XCTAssertTrue(state.mediaSubmit.isSubmitting, "a new composer must see the send")
+        _ = await state.sendStagedFiles(in: chat, draft: "caption", caption: "caption", visibleDraft: { "caption" })
+        XCTAssertEqual(state.stagedFiles[chat], [first, missing], "a second Return changes nothing")
+
+        let prefills = state.draftPrefillRequest
+        await gate.succeed(Data([1]))
+        _ = await send.value
+        XCTAssertEqual(endpoints.mediaRequests.map(\.caption), ["caption"])
+        XCTAssertEqual(state.stagedFiles[chat], [missing])
+        XCTAssertEqual(state.draftStore[chat], "")
+        XCTAssertEqual(state.draftPrefillRequest, prefills + 1, "the composer on screen drops the caption too")
+        XCTAssertFalse(state.mediaSubmit.isSubmitting)
+    }
+
+    func testSentFileDoesNotComeBackWhenItsChatIsFolded() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let gate = AttachmentLoadGate()
+        let state = AppState(runtimeClient: client, attachmentLoad: { try await gate.load(url: $0, maxBytes: $1) })
+        await openEvents(state, client, endpoints)
+        let phone = "254700000001@s.whatsapp.net", lid = "999000111222333@lid"
+        state.chats = [runtimeChat(lid)]
+        state.selectedChat = lid
+        state.stagedFiles[lid] = [URL(fileURLWithPath: "/photo.png")]
+        state.draftStore[lid] = "caption"
+        let send = Task {
+            await state.sendStagedFiles(in: lid, draft: "caption", caption: "caption", visibleDraft: { "caption" })
+        }
+        await gate.waitUntilStarted()
+        XCTAssertEqual(state.mediaSubmit.sendingChat, lid)
+        endpoints.emitEvent(.chatRemoved(lid, mergedInto: phone))
+        await settle { state.selectedChat == phone }
+        await gate.succeed(Data([1]))
+        _ = await send.value
+        XCTAssertEqual(endpoints.mediaRequests.count, 1)
+        XCTAssertEqual(state.stagedFiles, [phone: []])
+        XCTAssertEqual(state.draftStore[phone], "", "the caption went out with it")
+        XCTAssertNil(state.mediaSubmit.sendingChat)
     }
 
     func testRefusalNoticeFollowsTheConnection() async {

@@ -170,7 +170,9 @@ GET /search?q=deployment%20staging&limit=25
         "contacts":[{"jid":"…","full_name":"…"}]}
 ```
 
-FTS5 under the hood: terms are ANDed; exact-token matching (no prefix search in v0.1).
+FTS5 under the hood: terms are ANDed and match whole words, except that the
+last word also matches as a prefix once it has three letters, so a search
+works while it is being typed.
 Chats/contacts matched by substring on display name.
 
 ### Media (on-demand)
@@ -246,6 +248,7 @@ row per chat with pending items, so a busy group is one Done, not fifty:
   "work_groups":     [InboxConversation…],
   "starred_chats":   [Chat…],
   "done_recent":     [InboxItem…],
+  "snoozed":         [{"chat_jid", "chat_name", "kind", "until", "count"}…],
   "counts": {"total": n, "mentions": n, "direct": n, "work": n}
 }
 ```
@@ -254,7 +257,9 @@ row per chat with pending items, so a busy group is one Done, not fifty:
 `last_rowid` / `last_sender_jid` / `last_text` / `last_timestamp` (newest
 pending item, for deep-linking), `has_mention` (any pending item mentions me)
 and `count` (pending items). `done_recent` is a message-level audit trail of
-the last 7 days with `done_at` ordering.
+the last 7 days with `done_at` ordering. `snoozed` lists the conversations a
+snooze hides right now, soonest first; `until` is when their first item comes
+back. They are not part of `counts`.
 
 Semantics (docs/feature-audit-2026-08-30.md):
 
@@ -280,9 +285,13 @@ Local state (server-side persistent, per message/chat):
 - `POST /messages/{rowid}/star` `{starred: true|false}`
 - `POST /chats/{jid}/done` `{done: true|false}` — bulk: completes (or
   reopens) EVERY pending inbox item of the conversation; also clears any
-  conversation snooze
+  conversation snooze. A message snoozed on its own keeps that time while it
+  is done. `{done: false, since: <unix seconds>}` reopens only the
+  items completed since then, which undoes one Done
 - `POST /chats/{jid}/snooze` `{until: <unix seconds>}` — bulk: defers the
-  whole conversation, holding messages that arrive later
+  whole conversation, holding messages that arrive later; `0` clears that
+  deadline, and `{until: 0, messages: true}` also wakes messages snoozed one
+  by one
 - `POST /chats/{jid}/star` `{starred: true|false}` / `POST /chats/{jid}/work` `{work: true|false}`
 
 `done`/`star` on messages emit `message.updated` over the WebSocket; every

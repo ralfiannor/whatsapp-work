@@ -5,28 +5,70 @@ import SwiftUI
 
 struct MainView: View {
     @EnvironmentObject var state: AppState
+    @State private var columns = NavigationSplitViewVisibility.all
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columns) {
             ChatListView()
-                .safeAreaInset(edge: .bottom, spacing: 0) { UpdateBar(updater: state.updater) }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 0) {
+                        ConnectionStatus(sidecar: state.sidecar, style: .bar)
+                        UpdateBar(updater: state.updater)
+                    }
+                }
                 .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 380)
         } detail: {
-            if let chat = state.selectedChat {
-                TranscriptView(chatJID: chat)
-            } else if state.notesOpen {
-                NotesView(notes: state.notes)
-            } else {
-                VStack(spacing: 6) {
-                    Text("Select a conversation")
-                        .font(.title3).foregroundStyle(.secondary)
-                    Text("⌘K search · ⌘J next unread · ⌘1–⌘4 filters & inbox · ⌘5 notes")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+            detail
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    // No sidebar, no status: never hide trouble with it.
+                    if columns == .detailOnly {
+                        ConnectionStatus(sidecar: state.sidecar, style: .bar)
+                    }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        if let chat = state.selectedChat {
+            TranscriptView(chatJID: chat)
+        } else {
+            Group {
+                if state.notesOpen {
+                    NotesView(notes: state.notes)
+                } else {
+                    nothingSelected
+                }
+            }
+            .overlay(alignment: .bottom) { ToastView() }
+        }
+    }
+
+    private var nothingSelected: some View {
+        VStack(spacing: 14) {
+            Text("Select a conversation")
+                .font(.title3).foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                hint("⌘K", "Search messages, chats and contacts")
+                hint("⌘J", "Next unread chat")
+                hint("⌘4", "Work inbox")
+                hint("⌘5", "Notes")
+                hint("⌘/", "All keyboard shortcuts")
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func hint(_ keys: String, _ text: String) -> some View {
+        GridRow {
+            Text(keys)
+                .font(.system(size: 12, weight: .semibold))
+                .gridColumnAlignment(.trailing)
+            Text(text)
+                .font(.system(size: 12))
+        }
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -41,17 +83,31 @@ struct ChatListView: View {
                     Text("Inbox").tag(SidebarTab.inbox)
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .frame(maxWidth: .infinity)
+                Button {
+                    state.searchOpen = true
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Search messages, chats and contacts (⌘K)")
+                .accessibilityLabel("Search")
                 Button {
                     state.toggleFocusMode()
                 } label: {
                     Image(systemName: state.focusMode ? "moon.fill" : "moon")
                         .foregroundStyle(state.focusMode ? Color.accentColor : .secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(state.focusMode
-                      ? "Focus Mode on — only work chats notify"
-                      : "Focus Mode off — all chats notify")
+                      ? "Focus Mode is on: only work chats notify (⇧⌘F)"
+                      : "Focus Mode is off: all chats notify (⇧⌘F)")
                 .accessibilityLabel("Focus Mode")
                 .accessibilityValue(state.focusMode ? "on, only work chats notify" : "off")
             }
@@ -66,6 +122,7 @@ struct ChatListView: View {
                     Text("Mentions").tag("mentions")
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 Divider()
                 chatList
@@ -108,7 +165,7 @@ struct ChatListView: View {
             // build every loaded row on every update just to read its tag.
             ForEach(state.chats) { chat in
                 ChatRow(chat: chat,
-                        preview: state.resolveBareMentionTokens(in: chat.last_preview ?? ""),
+                        preview: state.previewLine(chat.last_preview ?? ""),
                         nickKey: chat.kind == "group" ? "" : state.nickColorKey(for: chat.jid),
                         focus: state.focusMode,
                         today: today,
@@ -143,7 +200,7 @@ struct ChatListView: View {
         }
         .onChange(of: state.selectedChat) { _, jid in
             guard let jid else { return }
-            let browsing = state.consumeSelectionBrowsing()
+            let browsing = state.consumeSelectionBrowsing(jid)
             Task {
                 await state.loadSelectedChat(jid)
                 if !browsing {
@@ -176,7 +233,7 @@ struct ChatListView: View {
         case "mentions":
             icon = "at"
             title = "No unread mentions"
-            subtitle = "You're all caught up. New @mentions appear here while unread.\nHandled mentions live in the Inbox (⌘4)."
+            subtitle = "New @mentions appear here until you read them.\nThe ones you still have to deal with stay in the Inbox (⌘4)."
         case "unread":
             icon = "envelope.open"
             title = "No unread messages"
@@ -199,31 +256,10 @@ struct ChatListView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// J/K: next/previous conversation (fires only while the list has key
-    /// focus — typing in the composer is never captured). The Notes row sits
-    /// at index -1, above the first chat.
+    /// J/K: fires only while the list has key focus — typing in the composer
+    /// is never captured.
     private func moveSelection(_ delta: Int) -> KeyPress.Result {
-        guard !state.chats.isEmpty else { return .ignored }
-        let current = state.notesOpen ? -1 : state.selectedChat.flatMap { jid in
-            state.chats.firstIndex(where: { $0.jid == jid })
-        }
-        let next: Int
-        switch current {
-        case let idx?: next = min(max(idx + delta, -1), state.chats.count - 1)
-        case nil: next = delta > 0 ? 0 : state.chats.count - 1
-        }
-        guard next >= 0 else {
-            state.openNotes()
-            return .handled
-        }
-        let jid = state.chats[next].jid
-        // At the end of the list nothing changes, and a leftover mark would
-        // swallow the next click's read.
-        if state.selectedChat != jid {
-            state.markSelectionBrowsing()
-            state.selectedChat = jid
-        }
-        return .handled
+        state.selectAdjacentChat(delta) ? .handled : .ignored
     }
 }
 
@@ -244,12 +280,13 @@ struct ChatRow: View, Equatable {
     /// Mute state when the row was built. A timed mute ends without any
     /// change to the chat, so `==` on the chat alone kept the bell crossed.
     let muted: Bool
-    /// Start of the current day: flips the time column from "HH:mm" to a
-    /// date at midnight without any change to the chat itself.
+    /// Start of the current day: flips the time column from "14:05" to
+    /// "Yesterday" at midnight without any change to the chat itself.
     let today: Date
     /// Action target only. A plain reference, deliberately not
     /// @EnvironmentObject: reading it never subscribes the row to updates.
     let actions: AppState
+    @Environment(\.colorSchemeContrast) private var contrast
 
     init(chat c: Chat, preview: String, nickKey: String, focus: Bool, today: Date, actions: AppState) {
         chat = c.jid
@@ -271,8 +308,8 @@ struct ChatRow: View, Equatable {
 
     var body: some View {
         rowBody
-            .opacity(focusMode && !isWork ? 0.45 : 1)
-            .contextMenu { menu }
+            .opacity(focusMode && !isWork ? (contrast == .increased ? 0.85 : 0.6) : 1)
+            .contextMenu { ChatMenuItems(chat: chatData, actions: actions) }
             // One VoiceOver stop per chat, counts and states spoken — the
             // badges and icons alone read as bare numbers and glyph names.
             .accessibilityElement(children: .combine)
@@ -291,134 +328,157 @@ struct ChatRow: View, Equatable {
         if !preview.isEmpty {
             parts.append(preview)
         }
-        let time = Self.timeString(chatData.last_message_ts ?? 0)
+        let time = DisplayDate.list(chatData.last_message_ts ?? 0)
         if !time.isEmpty { parts.append(time) }
         return parts.joined(separator: ", ")
-    }
-
-    private var menu: some View {
-        Group {
-            Button("Mark Read") { Task { await actions.commitRead(chat, source: .mouse) } }
-            Divider()
-            Button(chatData.is_pinned ? "Unpin" : "Pin") {
-                Task { await actions.setChatPinned(chat, pinned: !chatData.is_pinned) }
-            }
-            if muted {
-                Button("Unmute") { Task { await actions.setChatMuted(chat, muted: false) } }
-            } else {
-                Menu("Mute") {
-                    Button("For 8 Hours") { mute(for: 8 * 3600) }
-                    Button("For 1 Week") { mute(for: 7 * 24 * 3600) }
-                    Button("Always") { Task { await actions.setChatMuted(chat, muted: true) } }
-                }
-            }
-            Divider()
-            Button((chatData.is_starred ?? false) ? "Unstar" : "Star as Work Contact") {
-                Task { await actions.setChatStarred(chat, starred: !(chatData.is_starred ?? false)) }
-            }
-            if chatData.kind == "group" {
-                Button((chatData.is_work ?? false) ? "Remove from Work Groups" : "Mark as Work Group") {
-                    Task { await actions.setChatWork(chat, work: !(chatData.is_work ?? false)) }
-                }
-            }
-            if chatData.kind != "group" {
-                Button("Copy wa.me Link") { actions.copyWaMeLink(forChat: chat) }
-            }
-        }
-    }
-
-    private func mute(for duration: TimeInterval) {
-        let until = Date().addingTimeInterval(duration)
-        Task { await actions.setChatMuted(chat, muted: true, until: until) }
     }
 
     private var chatTitle: String {
         chatData.display_name.isEmpty ? AppState.prettyJID(chatData.jid) : chatData.display_name
     }
 
+    private var isGroup: Bool { chatData.kind == "group" }
+
     private var rowBody: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
-                Text(chatData.kind == "group" ? "#" : "@")
+                Text(isGroup ? "#" : "@")
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(.secondary)
-                Text(chatTitle)
-                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(chatData.kind == "group" ? .primary : IRCPalette.nickColor(nickKey))
-                    .lineLimit(1)
-                if chatData.is_pinned {
-                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary)
-                }
-                if muted {
-                    Image(systemName: "bell.slash.fill").font(.caption2).foregroundStyle(.secondary)
-                }
-                if chatData.is_starred == true {
-                    Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
-                }
-                if chatData.is_work ?? false {
-                    Image(systemName: "briefcase.fill").font(.caption2).foregroundStyle(.orange)
-                }
-                Spacer()
+                ListName(text: chatTitle, color: isGroup ? nil : IRCPalette.nickColor(nickKey))
+                if chatData.is_pinned { mark("pin.fill") }
+                if muted { mark("bell.slash.fill") }
+                if chatData.is_starred == true { mark("star.fill", .yellow) }
+                if chatData.is_work == true { mark("briefcase.fill", .orange) }
+                Spacer(minLength: 4)
                 if chatData.mentioned_unread > 0 {
                     // Mention state must be scannable without switching to
                     // the Mentions filter: glyph + number, not color alone.
-                    Text("@\(chatData.mentioned_unread)")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5).padding(.vertical, 0)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.25)))
-                        .foregroundStyle(Color.accentColor)
+                    CountBadge(text: "@\(chatData.mentioned_unread)", tone: .mention)
                 }
                 if chatData.unread_count > 0 {
-                    Text("\(chatData.unread_count)")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5).padding(.vertical, 0)
-                        .background(Capsule().fill(Color(red: 0.75, green: 0.15, blue: 0.15)))
-                        .foregroundStyle(.white)
+                    // A muted chat counts, but must not shout.
+                    CountBadge(text: "\(chatData.unread_count)", tone: muted ? .quiet : .unread)
                 }
             }
-            HStack {
+            HStack(spacing: 6) {
                 Text(preview)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Spacer()
-                Text(Self.timeString(chatData.last_message_ts ?? 0))
+                Spacer(minLength: 4)
+                Text(DisplayDate.list(chatData.last_message_ts ?? 0))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .fixedSize()
             }
         }
-        .padding(.vertical, 1)
+        .padding(.vertical, 2)
         .simultaneousGesture(TapGesture().onEnded {
             Task { await actions.openChatRow(chat, source: .mouse) }
         })
     }
 
-    static func timeString(_ ts: Int64) -> String {
-        guard ts > 0 else { return "" }
-        let date = Date(timeIntervalSince1970: TimeInterval(ts))
-        let cal = Calendar.current
-        if cal.isDateInToday(date) {
-            return date.formatted(date: .omitted, time: .shortened)
-        }
-        return date.formatted(.dateTime.month(.abbreviated).day())
+    private func mark(_ icon: String, _ color: Color? = nil) -> some View {
+        Image(systemName: icon)
+            .font(.caption2)
+            .foregroundStyle(color.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
     }
 }
 
-struct CircleAvatar: View {
-    let name: String
-    let kind: String
+/// A chat's name in a sidebar list. On the accent-colored selection a nick
+/// color has no contrast left, so a selected row uses the plain text color.
+struct ListName: View {
+    let text: String
+    /// nil: the plain text color (groups).
+    let color: Color?
+    @Environment(\.backgroundProminence) private var prominence
 
     var body: some View {
-        ZStack {
-            Circle().fill(avatarColor.opacity(0.25))
-            Text(String(name.prefix(1)).uppercased())
-                .font(.headline)
-        }
-        .frame(width: 34, height: 34)
-        .accessibilityHidden(true) // decorative: the name is always beside it
+        Text(text)
+            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+            .foregroundStyle(prominence == .increased ? Color.primary : (color ?? .primary))
+            .lineLimit(1)
+    }
+}
+
+/// A count at the end of a list row. Solid fills: the old accent-on-accent
+/// tint disappeared on a selected row.
+struct CountBadge: View {
+    enum Tone { case unread, mention, quiet }
+
+    let text: String
+    let tone: Tone
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            .background(Capsule().fill(fill))
+            .foregroundStyle(tone == .mention ? Color.black : .white)
+            .fixedSize()
     }
 
-    private var avatarColor: Color {
-        kind == "group" ? .blue : .green
+    private var fill: Color {
+        switch tone {
+        case .unread: return Color(red: 0.75, green: 0.15, blue: 0.15)
+        case .mention: return IRCPalette.ownColor
+        case .quiet: return Color(white: 0.40)
+        }
+    }
+}
+
+/// Everything a chat can be told to do: the row's context menu, the
+/// transcript header's menu and the menu bar's Chat menu are this one list.
+struct ChatMenuItems: View {
+    let chat: Chat
+    let actions: AppState
+    /// Raw identifiers are for the header and the menu bar, where somebody
+    /// went looking for them.
+    var identifiers = false
+
+    private var jid: String { chat.jid }
+    private var isGroup: Bool { jid.hasSuffix("@g.us") }
+
+    var body: some View {
+        Button("Mark as Read") { Task { await actions.commitRead(jid, source: .mouse) } }
+            .disabled(chat.unread_count == 0)
+        Divider()
+        Button(chat.is_pinned ? "Unpin" : "Pin") {
+            Task { await actions.setChatPinned(jid, pinned: !chat.is_pinned) }
+        }
+        if chat.isMuted() {
+            Button("Unmute") { Task { await actions.setChatMuted(jid, muted: false) } }
+        } else {
+            Menu("Mute") {
+                Button("For 8 Hours") { mute(for: 8 * 3600) }
+                Button("For 1 Week") { mute(for: 7 * 24 * 3600) }
+                Button("Always") { Task { await actions.setChatMuted(jid, muted: true) } }
+            }
+        }
+        Divider()
+        Button(chat.is_starred == true ? "Unstar" : "Star as Work Contact") {
+            Task { await actions.setChatStarred(jid, starred: chat.is_starred != true) }
+        }
+        if isGroup {
+            Button(chat.is_work == true ? "Remove from Work Groups" : "Mark as Work Group") {
+                Task { await actions.setChatWork(jid, work: chat.is_work != true) }
+            }
+        }
+        if !isGroup || identifiers { Divider() }
+        if !isGroup {
+            Button("Copy wa.me Link") { actions.copyWaMeLink(forChat: jid) }
+        }
+        if identifiers {
+            Button(isGroup ? "Copy Group ID (JID)" : "Copy JID") { actions.copyIdentifier(jid, named: "JID") }
+            if let lid = actions.lid(forChat: jid), lid != jid {
+                Button("Copy LID") { actions.copyIdentifier(lid, named: "LID") }
+            }
+        }
+    }
+
+    private func mute(for duration: TimeInterval) {
+        let until = Date().addingTimeInterval(duration)
+        Task { await actions.setChatMuted(jid, muted: true, until: until) }
     }
 }

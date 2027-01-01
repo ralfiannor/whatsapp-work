@@ -12,13 +12,19 @@ import AppKit
 final class MediaPreviewStore: ObservableObject {
     @Published private(set) var images: [Int64: NSImage] = [:]
     @Published private(set) var loading: Set<Int64> = []
+    /// "downloaded" rows whose file turned out to be gone: these go back to
+    /// the click-to-load button.
+    @Published private(set) var missing: Set<Int64> = []
 
-    /// Decoded-image RAM budget: ~48 MB of bitmaps, evicting oldest-media
-    /// entries (rowids grow with recency) first. A count-only cap let 240
-    /// × 720 px bitmaps accumulate to hundreds of MB. `bytes` and `images`
-    /// change together on every path.
-    private static let byteBudget = 48 << 20
+    /// Decoded-image RAM budget: ~48 MB of bitmaps, evicting the ones loaded
+    /// longest ago first. Previews load by themselves as rows appear, so the
+    /// order must be the load order: with "lowest rowid first", two old photos
+    /// on screen evicted each other for ever. A count-only cap let 240
+    /// × 720 px bitmaps accumulate to hundreds of MB. `bytes`, `loadOrder` and
+    /// `images` change together on every path.
+    static let byteBudget = 48 << 20
     private var bytes: [Int64: Int] = [:]
+    private var loadOrder: [Int64] = []
 
     /// Claims the load for `rowID`; false while one is already running.
     func beginLoad(_ rowID: Int64) -> Bool {
@@ -32,7 +38,19 @@ final class MediaPreviewStore: ObservableObject {
     func store(_ decoded: AppState.DecodedImage, for rowID: Int64) {
         images[rowID] = decoded.image
         bytes[rowID] = decoded.bytes
-        trim(keeping: rowID)
+        loadOrder.removeAll { $0 == rowID }
+        loadOrder.append(rowID)
+        if missing.contains(rowID) { missing.remove(rowID) }
+        trim()
+    }
+
+    func markMissing(_ rowID: Int64) {
+        missing.insert(rowID)
+    }
+
+    /// The core answers again: what failed while it was down may load now.
+    func retryMissing() {
+        if !missing.isEmpty { missing = [] }
     }
 
     /// Chat switch: bound decoded-image RAM per chat.
@@ -40,24 +58,23 @@ final class MediaPreviewStore: ObservableObject {
         guard !images.isEmpty else { return }
         images.removeAll(keepingCapacity: false)
         bytes.removeAll()
+        loadOrder.removeAll()
     }
 
     /// Logout: nothing account-scoped survives.
     func reset() {
         removeAllImages()
         loading = []
+        missing = []
     }
 
-    /// `keeping`: the image that was just loaded. In old history its rowid is
-    /// the lowest, and evicting it right away made tapping it do nothing.
-    private func trim(keeping loaded: Int64) {
+    /// The image that was just loaded always stays.
+    private func trim() {
         var total = bytes.values.reduce(0, +)
-        guard total > Self.byteBudget else { return }
-        for id in bytes.keys.sorted(by: <) where id != loaded {
-            guard total > Self.byteBudget else { break }
-            total -= bytes[id] ?? 0
+        while total > Self.byteBudget, loadOrder.count > 1 {
+            let id = loadOrder.removeFirst()
+            total -= bytes.removeValue(forKey: id) ?? 0
             images.removeValue(forKey: id)
-            bytes.removeValue(forKey: id)
         }
     }
 }

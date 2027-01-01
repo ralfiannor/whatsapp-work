@@ -152,10 +152,30 @@ in a request path is a bug. Full-scan diagnostics (COUNT/GROUP BY) are for
   offset stays, content jumps; row heights settle over several passes), so
   every older-page prepend goes through `TranscriptScrollBridge`.
   `defaultScrollAnchor(.bottom)` does not position a List; open/switch
-  scrolls to the bottom sentinel explicitly.
+  scrolls to the bottom sentinel explicitly. "Is the reader at the end?" comes
+  from the clip view (`TranscriptScrollBridge.isAtBottom`). `proxy.scrollTo`
+  moves it inside SwiftUI's update: `@State` written from a bounds
+  notification there was lost, and the next message pulled the reader away
+  (`testTranscriptKeepsItsPlace`, macOS 15). Hand it over one turn later.
+  Rows are measured, and the document resized, before a scroll announces its
+  new position: whatever keeps the end in sight waits a turn too, and every
+  jump calls `willJump()` first.
+- A `simultaneousGesture` on a whole row also fires for the buttons in it.
+  Put it on the parts that open something.
+- User-facing times, media names and snooze choices come from
+  `Core/DisplayText.swift` — one wording everywhere, and it runs in the unit
+  tests without a window.
+- The app is dark on every Mac: `AppDelegate` sets `NSApp.appearance`, which
+  also covers sheets, alerts and Settings. Nick colors must keep a contrast of
+  4.5:1 on both backgrounds (`IRCPaletteTests`).
+- `UISnapshotTests` renders every screen with fictional data and CI uploads
+  the pictures (`ui-snapshots`). Look at them after a visual change, and add a
+  scene for a new state.
 - Image decode goes through `downsampledImage` in a detached task
   (`nonisolated`); decoded-image RAM is byte-budgeted inside
-  `MediaPreviewStore` (images and their byte costs change together).
+  `MediaPreviewStore` (images and their byte costs change together), and it
+  evicts in load order: previews load by themselves when a row appears, so
+  any other order lets rows on screen evict each other for ever.
 - Replace-after-await races: `open()`, `loadOlderMessages`, `refreshChats`
   must MERGE, not overwrite (WS events land during fetches). Filtered chat
   views (`unread`/`mentions`) are server-authoritative — never merge local

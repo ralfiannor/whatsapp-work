@@ -137,4 +137,8 @@ func TestHotQueriesUseIndexes(t *testing.T) {
 	if !strings.Contains(p, "idx_local_state_pending") || strings.Contains(p, "SCAN m\n") || strings.Contains(p, "SCAN messages") {
 		t.Errorf("inbox:\n%s", p)
 	}
+	p = plan(storage.SnoozedQuery, 0, 0, 50)
+	if !strings.Contains(p, "idx_local_state_pending") || strings.Contains(p, "SCAN m\n") || strings.Contains(p, "SCAN messages") {
+		t.Errorf("snoozed:\n%s", p)
+	}
 }

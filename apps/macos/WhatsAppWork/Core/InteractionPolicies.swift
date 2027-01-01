@@ -608,6 +608,8 @@ struct ComposerMediaSubmitOutcome: Equatable {
     let accepted: Bool
     let succeeded: Bool
     let completion: ComposerMediaSendCompletion
+    /// What went out, whichever chat is on screen by then.
+    var sentURLs: [URL] = []
 }
 
 /// Owns the complete attachment-submit lifecycle used by ComposerBar. The
@@ -620,6 +622,8 @@ struct ComposerMediaSubmitOutcome: Equatable {
 @MainActor
 final class ComposerMediaSubmitAction: ObservableObject {
     @Published private(set) var isSubmitting = false
+    /// Whose files are going out; another chat may be on screen.
+    private(set) var sendingChat: String?
     /// 1-based position of the file being sent, for "2/5" progress.
     @Published private(set) var sendingIndex = 0
     @Published private(set) var sendingTotal = 0
@@ -652,6 +656,7 @@ final class ComposerMediaSubmitAction: ObservableObject {
             )
         }
 
+        sendingChat = operation.chatJID
         isSubmitting = true
         sendingTotal = operation.attachmentURLs.count
         var sent: [URL] = []
@@ -675,12 +680,14 @@ final class ComposerMediaSubmitAction: ObservableObject {
             visibleAttachmentURLs: snapshot.visibleAttachmentURLs
         )
         isSubmitting = tracker.isSubmitting
+        sendingChat = nil
         sendingIndex = 0
         sendingTotal = 0
         return ComposerMediaSubmitOutcome(
             accepted: true,
             succeeded: sent.count == operation.attachmentURLs.count,
-            completion: completion
+            completion: completion,
+            sentURLs: sent
         )
     }
 }
@@ -712,5 +719,24 @@ struct ResponderActionDispatcher {
     @discardableResult
     func perform(_ action: Action) -> Bool {
         sender(action.selector)
+    }
+}
+
+/// The number on the jump-to-latest button.
+enum NewMessagesBelow {
+    /// Messages from others after the row `seen`; 0 when nothing is waiting
+    /// or the row has left the transcript.
+    static func count(after seen: Int64?, in messages: [Message]) -> Int {
+        guard let seen, let index = messages.lastIndex(where: { $0.id == seen }) else { return 0 }
+        return messages[(index + 1)...].filter { !$0.from_me }.count
+    }
+
+    /// The row to count from when the transcript ended at `old` before the
+    /// last change. Never a message still being sent: its echo replaces the
+    /// row, and the count would stop.
+    static func lastSeen(endingAt old: Int64?, in messages: [Message]) -> Int64? {
+        let end = messages.lastIndex { $0.id == old } ?? messages.count - 2
+        guard end >= 0 else { return nil }
+        return messages[...end].last { $0.id > 0 }?.id
     }
 }

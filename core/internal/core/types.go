@@ -257,6 +257,7 @@ type InboxItem struct {
 	ChatName   string `json:"chat_name"`
 	SenderJID  string `json:"sender_jid"`
 	Timestamp  int64  `json:"timestamp"`
+	Kind       string `json:"kind"`
 	Text       string `json:"text"`
 	HasMention bool   `json:"has_mention"`
 	Starred    bool   `json:"starred"`
@@ -282,6 +283,16 @@ type InboxConversation struct {
 	Count        int    `json:"count"`       // pending items in this conversation
 }
 
+// SnoozedConversation is a conversation with pending items that a snooze
+// hides from the inbox right now.
+type SnoozedConversation struct {
+	ChatJID  string `json:"chat_jid"`
+	ChatName string `json:"chat_name"`
+	Kind     string `json:"kind"`  // direct | group
+	Until    int64  `json:"until"` // when the first hidden item comes back
+	Count    int    `json:"count"` // hidden items
+}
+
 // InboxCounts summarizes the inbox for badge totals (conversations).
 type InboxCounts struct {
 	Total    int `json:"total"`
@@ -297,5 +308,7 @@ type Inbox struct {
 	WorkGroups   []InboxConversation `json:"work_groups"`
 	StarredChats []Chat              `json:"starred_chats"`
 	DoneRecent   []InboxItem         `json:"done_recent"`
+	// Snoozed lists what a snooze hides, soonest first. Not in Counts.
+	Snoozed []SnoozedConversation `json:"snoozed"`
 	Counts       InboxCounts         `json:"counts"`
 }
