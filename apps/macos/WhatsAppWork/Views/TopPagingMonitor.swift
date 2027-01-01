@@ -27,6 +27,8 @@ final class TranscriptScrollBridge: ObservableObject {
     /// Is the latest message in sight right now? Decisions ask here; the
     /// published copy is a turn behind.
     var isAtBottom: Bool { probe?.atBottom ?? true }
+    /// Same, but false while a jump to a message is landing.
+    var followsEnd: Bool { probe?.followsEnd ?? true }
 
     @Published private(set) var isReadingHistory = false
     /// The newest message when others began to arrive below the reader; nil
@@ -56,6 +58,12 @@ final class TranscriptScrollBridge: ObservableObject {
 
     func holdPositionForPrepend() {
         probe?.holdBottomDistance()
+    }
+
+    /// Call right before scrolling to a message: nothing may pull the reader
+    /// back to the end, or to the row they came from, while the jump lands.
+    func willJump() {
+        probe?.willJump()
     }
 }
 
@@ -110,6 +118,14 @@ struct TopPagingMonitor: NSViewRepresentable {
         private(set) var atBottom = true
         /// About two lines: close enough to keep following new messages.
         private static let bottomTolerance: CGFloat = 40
+        /// How far from the end the reader stopped, within that tolerance.
+        /// Kept as it is when the content grows: pinning to the very end
+        /// would take back the first points of a slow scroll up.
+        private var endDistance: CGFloat = 0
+        private var endCheckScheduled = false
+        /// Until then a jump is landing, and the end is not kept in sight.
+        private var jumpDeadline = Date.distantPast
+        var followsEnd: Bool { atBottom && Date() > jumpDeadline }
         var chatJID = ""
 
         private weak var observedClip: NSClipView?
@@ -139,6 +155,8 @@ struct TopPagingMonitor: NSViewRepresentable {
             hasSeenScrolledAway = false
             exhausted = false
             atBottom = true
+            endDistance = 0
+            jumpDeadline = .distantPast
             endHold()
         }
 
@@ -210,11 +228,7 @@ struct TopPagingMonitor: NSViewRepresentable {
                 applyHold()
                 return
             }
-            let nowAtBottom = documentHeight - clip.bounds.maxY < Self.bottomTolerance
-            if nowAtBottom != atBottom {
-                atBottom = nowAtBottom
-                bridge?.positionChanged()
-            }
+            updatePosition()
             let atTop = clip.bounds.minY <= TopPagingThreshold.atTopBound(visibleHeight: clip.bounds.height)
             guard atTop else {
                 hasSeenScrolledAway = true
@@ -231,37 +245,59 @@ struct TopPagingMonitor: NSViewRepresentable {
             }
         }
 
-        /// The viewport changed size: the composer grew by a reply or a second
-        /// line, or the window was resized. AppKit keeps the top edge, which
-        /// pushed the latest message, often the one being answered, out of
-        /// sight.
-        @objc private func clipFrameChanged() {
-            guard atBottom, heldBottomDistance == nil else { return }
-            scrollToEnd()
-            // Once more when a new width has wrapped the rows again.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.atBottom, self.heldBottomDistance == nil else { return }
-                self.scrollToEnd()
+        private func updatePosition() {
+            guard let clip = observedClip else { return }
+            let distance = documentHeight - clip.bounds.maxY
+            let nowAtBottom = distance < Self.bottomTolerance
+            if nowAtBottom { endDistance = max(0, distance) }
+            if nowAtBottom != atBottom {
+                atBottom = nowAtBottom
+                bridge?.positionChanged()
             }
         }
 
-        private func scrollToEnd() {
-            guard let clip = observedClip else { return }
-            let target = max(0, documentHeight - clip.bounds.height)
-            guard abs(clip.bounds.minY - target) > 0.5 else { return }
-            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: target))
-            clip.enclosingScrollView?.reflectScrolledClipView(clip)
+        /// The viewport changed size: the composer grew by a reply or a second
+        /// line, or the window was resized. AppKit keeps the top edge, which
+        /// pushed the latest message, often the one being answered, out of
+        /// sight. Held, not moved once: a new width wraps the rows again over
+        /// several passes.
+        @objc private func clipFrameChanged() {
+            guard let clip = observedClip, followsEnd else { return }
+            hold(clip.bounds.height + endDistance)
+            applyHold()
         }
 
         @objc private func documentFrameChanged() {
-            guard heldBottomDistance != nil else { return }
-            applyHold()
-            scheduleHoldRelease()
+            if heldBottomDistance != nil {
+                applyHold()
+                scheduleHoldRelease()
+                return
+            }
+            // A row grew below or inside the viewport (a photo loaded, larger
+            // text). Next turn: in a jump the rows are measured, and this
+            // called, before the new position is announced.
+            guard followsEnd, !endCheckScheduled else { return }
+            endCheckScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.endCheckScheduled = false
+                guard self.followsEnd, self.heldBottomDistance == nil, let clip = self.observedClip else { return }
+                self.scroll(toBottomDistance: clip.bounds.height + self.endDistance)
+            }
+        }
+
+        func willJump() {
+            endHold()
+            jumpDeadline = Date().addingTimeInterval(0.5)
         }
 
         func holdBottomDistance() {
             guard let clip = observedClip else { return }
-            heldBottomDistance = documentHeight - clip.bounds.minY
+            hold(documentHeight - clip.bounds.minY)
+        }
+
+        private func hold(_ bottomDistance: CGFloat) {
+            heldBottomDistance = bottomDistance
             // Hard cap: a hold must never fight the reader's own scrolling
             // for longer than a layout pass or two.
             holdDeadline = Date().addingTimeInterval(1)
@@ -269,8 +305,13 @@ struct TopPagingMonitor: NSViewRepresentable {
         }
 
         private func applyHold() {
-            guard let clip = observedClip, let held = heldBottomDistance else { return }
-            let target = max(0, documentHeight - held)
+            if let heldBottomDistance { scroll(toBottomDistance: heldBottomDistance) }
+        }
+
+        /// Puts the top of the viewport this far above the document's end.
+        private func scroll(toBottomDistance distance: CGFloat) {
+            guard let clip = observedClip else { return }
+            let target = max(0, documentHeight - distance)
             guard abs(clip.bounds.minY - target) > 0.5 else { return }
             clip.scroll(to: NSPoint(x: clip.bounds.minX, y: target))
             clip.enclosingScrollView?.reflectScrolledClipView(clip)

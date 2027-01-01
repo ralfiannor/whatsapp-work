@@ -13,12 +13,17 @@ final class UXStateTests: XCTestCase {
 
     @MainActor
     private func makeState() throws -> AppState {
+        AppState(runtimeClient: try makeClient())
+    }
+
+    @MainActor
+    private func makeClient() throws -> AppRuntimeClient {
         RecordingURLProtocol.reset()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [RecordingURLProtocol.self]
         let api = APIClient(base: try XCTUnwrap(URL(string: "http://127.0.0.1:43125")),
                             token: "ux-test", sessionConfiguration: configuration)
-        return AppState(runtimeClient: AppRuntimeClient(api: api))
+        return AppRuntimeClient(api: api)
     }
 
     @MainActor
@@ -153,6 +158,30 @@ final class UXStateTests: XCTestCase {
         XCTAssertTrue(state.mediaPreviews.missing.isEmpty)
     }
 
+    /// A chat opened while the core was away is opened again with the new
+    /// core, not only filled with messages: the member list kept spinning.
+    @MainActor
+    func testReconnectOpensTheChatThatFailed() async throws {
+        let group = "120363000000000001@g.us"
+        let state = AppState()
+        state.selectedChat = group
+        await state.loadSelectedChat(group)
+        XCTAssertTrue(state.failedPages.contains(group))
+        state.mediaPreviews.markMissing(7)
+
+        let client = try makeClient()
+        state.installRuntimeClient(client)
+        await state.startConnectionRefresh(.initial, client: client).value
+
+        XCTAssertFalse(state.failedPages.contains(group))
+        XCTAssertNotNil(state.messagesByChat[group])
+        XCTAssertTrue(state.mediaPreviews.missing.isEmpty)
+        for _ in 0..<200 where RecordingURLProtocol.bodies(of: "/groups/\(group)/members").isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(RecordingURLProtocol.bodies(of: "/groups/\(group)/members").count, 1)
+    }
+
     private static func listed(_ jid: String) -> Chat {
         Chat(jid: jid, kind: "direct", display_name: "Sample AC Service",
              unread_count: 0, mentioned_unread: 0, is_pinned: false, is_muted: false)
@@ -229,6 +258,7 @@ private final class RecordingURLProtocol: URLProtocol, @unchecked Sendable {
         switch url.path {
         case _ where failure != nil: answer = failure ?? ""
         case "/inbox": answer = #"{"counts":{"mentions":0,"direct_messages":0,"work_groups":0,"total":0}}"#
+        case "/chats": answer = #"{"chats":[]}"#
         case let path where path.hasSuffix("/messages"): answer = #"{"messages":[]}"#
         default: answer = "{}"
         }

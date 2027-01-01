@@ -162,11 +162,40 @@ struct WhatsAppWorkApp: App {
     }
 }
 
-/// The app keeps running, and notifying, with its window closed. A menu item
-/// that shows something must bring the window back first.
+/// The app keeps running, and notifying, with its window closed. Whatever
+/// shows something there must bring the window back first.
+@MainActor
 enum MainWindow {
-    static let id = "main"
-    @MainActor static var isOpen = false
+    nonisolated static let id = "main"
+    fileprivate(set) static weak var window: NSWindow?
+    fileprivate static var open: OpenWindowAction?
+    private static var openedAt = Date.distantPast
+
+    static func show() {
+        if let window, window.isMiniaturized {
+            window.deminiaturize(nil)
+        } else if let window, window.isVisible {
+            // A sheet keeps the keyboard.
+            if !window.isKeyWindow, window.attachedSheet == nil { window.makeKeyAndOrderFront(nil) }
+        } else if Date().timeIntervalSince(openedAt) > 1 {
+            // A held shortcut repeats before the window is there.
+            openedAt = Date()
+            open?.callAsFunction(id: id)
+        }
+    }
+}
+
+/// Reports the window its view lands in.
+private struct MainWindowReader: NSViewRepresentable {
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { MainWindow.window = window }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) {}
 }
 
 struct WindowButton: View {
@@ -181,7 +210,8 @@ struct WindowButton: View {
 
     var body: some View {
         Button(title) {
-            if !MainWindow.isOpen { openWindow(id: MainWindow.id) }
+            MainWindow.open = openWindow
+            MainWindow.show()
             action()
         }
     }
@@ -293,6 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let info = response.notification.request.content.userInfo
         if let chat = info[AppState.notificationChatKey] as? String {
             Task { @MainActor in
+                MainWindow.show()
                 await AppDelegate.state?.openChat(fromNotification: chat)
             }
         }
@@ -302,6 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
 struct RootView: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         // Dark app-wide; AppDelegate forces the same on sheets and panels.
@@ -329,9 +361,9 @@ struct RootView: View {
         } message: {
             Text("This Mac is unlinked from WhatsApp and its local message history and media cache are deleted. Your phone keeps everything; linking again re-syncs history.")
         }
-        .onDisappear { MainWindow.isOpen = false }
+        .background(MainWindowReader())
         .onAppear {
-            MainWindow.isOpen = true
+            MainWindow.open = openWindow
             AppDelegate.state = state
             // Booting a test host would spawn a real core on the developer's
             // data dir, and orphan reclaim would kill the core of any running

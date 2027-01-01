@@ -110,6 +110,19 @@ final class UISnapshotTests: XCTestCase {
         XCTAssertLessThan(clip.bounds.height, shortViewport, "the reply banner takes room")
         XCTAssertLessThan(belowViewport(), 40, "the message being answered stays in sight")
 
+        window.setContentSize(Self.minimum)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertLessThan(belowViewport(), 40, "a narrower window wraps the rows again and keeps the end")
+
+        let height = clip.documentView?.frame.height ?? 0
+        let last = try XCTUnwrap(state.messagesByChat[Fixture.group]?.indices.last)
+        state.messagesByChat[Fixture.group]?[last].text = String(repeating: "One more line.\n", count: 12)
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertGreaterThan(clip.documentView?.frame.height ?? 0, height + 100, "the last row grew")
+        XCTAssertLessThan(belowViewport(), 40, "a row that grows at the end stays in sight")
+
+        // The composer shrinks in the same turn: that must not undo the jump.
+        state.clearReply(for: Fixture.group)
         state.pendingAnchor = .init(chatJID: Fixture.group, messageID: "FIXTURE10040")
         state.messagesByChat[Fixture.group]?.removeFirst()
         try await Task.sleep(for: .seconds(0.8))

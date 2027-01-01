@@ -470,10 +470,10 @@ private struct MessageList: View, Equatable {
             // a busy group must not make the transcript swim).
             .onChange(of: messages.last?.id) { old, _ in
                 // Negative ids are messages just sent from here: always show.
-                if scrollBridge.isAtBottom || (messages.last?.id ?? 0) < 0 {
+                if scrollBridge.followsEnd || (messages.last?.id ?? 0) < 0 {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 } else {
-                    scrollBridge.messagesArrived(after: old)
+                    scrollBridge.messagesArrived(after: NewMessagesBelow.lastSeen(endingAt: old, in: messages))
                 }
             }
             .onAppear {
@@ -624,6 +624,7 @@ private struct MessageList: View, Equatable {
         // scrollTo from inside a gesture handler needs the next runloop
         // pass — called synchronously the List ignores it.
         DispatchQueue.main.async {
+            scrollBridge.willJump()
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
                 proxy.scrollTo(m.id, anchor: .center)
             }
@@ -649,7 +650,7 @@ private struct MessageList: View, Equatable {
             // its busy "false" is not the end of history.
             guard !loadingOlder else { return }
             Task {
-                let loaded = await loadOlder()
+                let loaded = await loadOlder(holdingPosition: true)
                 if !loaded, state.pendingAnchor == anchor {
                     // loadOlder made no progress: end of history, target absent.
                     state.pendingAnchor = nil
@@ -661,6 +662,7 @@ private struct MessageList: View, Equatable {
         state.pendingAnchor = nil
         flash(m.id)
         DispatchQueue.main.async {
+            scrollBridge.willJump()
             proxy.scrollTo(m.id, anchor: .center)
         }
     }
@@ -674,7 +676,9 @@ private struct MessageList: View, Equatable {
         guard !loadingOlder, messages.count >= 50 else { return false }
         loadingOlder = true
         let loaded = await state.loadOlderMessages(for: chatJID)
-        if loaded && holdingPosition { scrollBridge.holdPositionForPrepend() }
+        // The probe outlives chat switches: a page that lands after one must
+        // not hold the next chat in place.
+        if loaded && holdingPosition && state.selectedChat == chatJID { scrollBridge.holdPositionForPrepend() }
         loadingOlder = false
         return loaded
     }

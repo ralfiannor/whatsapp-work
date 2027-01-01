@@ -723,4 +723,13 @@ enum NewMessagesBelow {
         guard let seen, let index = messages.lastIndex(where: { $0.id == seen }) else { return 0 }
         return messages[(index + 1)...].filter { !$0.from_me }.count
     }
+
+    /// The row to count from when the transcript ended at `old` before the
+    /// last change. Never a message still being sent: its echo replaces the
+    /// row, and the count would stop.
+    static func lastSeen(endingAt old: Int64?, in messages: [Message]) -> Int64? {
+        let end = messages.lastIndex { $0.id == old } ?? messages.count - 2
+        guard end >= 0 else { return nil }
+        return messages[...end].last { $0.id > 0 }?.id
+    }
 }

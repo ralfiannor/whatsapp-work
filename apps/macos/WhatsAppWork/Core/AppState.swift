@@ -485,6 +485,14 @@ final class AppState: ObservableObject {
             case .openTranscript:
                 guard let chat = self.selectedChat,
                       self.isCurrentRefreshClient(capturedClient) else { return .success }
+                // Only a new core: what failed on the old one may load now.
+                if reason == .initial { self.mediaPreviews.retryMissing() }
+                if self.failedPages.contains(chat) {
+                    // Opened while the core was away. Open it again, with its
+                    // unread divider and members, not just the messages.
+                    await self.retryTranscript(chat)
+                    return self.isCurrentRefreshClient(capturedClient) ? .success : .cancelled
+                }
                 let page = self.performanceSignposts.beginMessagePage()
                 var pageOutcome = PerformanceSignpostLifecycle.Outcome.cancelled
                 defer { self.performanceSignposts.endMessagePage(page, outcome: pageOutcome) }
@@ -492,8 +500,6 @@ final class AppState: ObservableObject {
                     let response = try await capturedClient.messages(chat: chat)
                     guard self.isCurrentRefreshClient(capturedClient) else { return .cancelled }
                     self.mergeMessages(response.messages, into: chat)
-                    self.failedPages.remove(chat)
-                    self.mediaPreviews.retryMissing()
                     pageOutcome = .completed
                 } catch {
                     pageOutcome = Task.isCancelled ? .cancelled : .failed

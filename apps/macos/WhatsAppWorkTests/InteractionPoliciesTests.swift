@@ -972,6 +972,23 @@ final class InteractionPoliciesTests: XCTestCase {
         XCTAssertEqual(NewMessagesBelow.count(after: 99, in: later), 0, "the row was replaced or deleted")
     }
 
+    /// A message still being sent has a temporary id; the count starts from a
+    /// row that stays.
+    func testNewMessagesBelowStartFromARowThatStays() {
+        let chat = "254700000001@s.whatsapp.net"
+        let read = message(id: 500, chat: chat, text: "read")
+        let sending = message(id: -5, chat: chat, text: "mine", fromMe: true)
+        let sent = message(id: 501, chat: chat, text: "mine", fromMe: true)
+        let new = message(id: 502, chat: chat, text: "new")
+
+        XCTAssertEqual(NewMessagesBelow.lastSeen(endingAt: 500, in: [read, new]), 500)
+        XCTAssertEqual(NewMessagesBelow.lastSeen(endingAt: -5, in: [read, sending, new]), 500)
+        XCTAssertEqual(NewMessagesBelow.lastSeen(endingAt: -5, in: [read, sent]), 500, "the echo replaced it")
+        XCTAssertEqual(NewMessagesBelow.lastSeen(endingAt: -5, in: [read, sent, new]), 501)
+        XCTAssertNil(NewMessagesBelow.lastSeen(endingAt: nil, in: [new]))
+        XCTAssertNil(NewMessagesBelow.lastSeen(endingAt: nil, in: []))
+    }
+
     private enum TestReadError: Error {
         case failed
     }

@@ -157,6 +157,9 @@ in a request path is a bug. Full-scan diagnostics (COUNT/GROUP BY) are for
   moves it inside SwiftUI's update: `@State` written from a bounds
   notification there was lost, and the next message pulled the reader away
   (`testTranscriptKeepsItsPlace`, macOS 15). Hand it over one turn later.
+  Rows are measured, and the document resized, before a scroll announces its
+  new position: whatever keeps the end in sight waits a turn too, and every
+  jump calls `willJump()` first.
 - A `simultaneousGesture` on a whole row also fires for the buttons in it.
   Put it on the parts that open something.
 - User-facing times, media names and snooze choices come from
