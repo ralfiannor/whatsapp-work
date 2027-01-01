@@ -285,7 +285,8 @@ Local state (server-side persistent, per message/chat):
 - `POST /messages/{rowid}/star` `{starred: true|false}`
 - `POST /chats/{jid}/done` `{done: true|false}` — bulk: completes (or
   reopens) EVERY pending inbox item of the conversation; also clears any
-  conversation snooze. `{done: false, since: <unix seconds>}` reopens only the
+  conversation snooze. A message snoozed on its own keeps that time while it
+  is done. `{done: false, since: <unix seconds>}` reopens only the
   items completed since then, which undoes one Done
 - `POST /chats/{jid}/snooze` `{until: <unix seconds>}` — bulk: defers the
   whole conversation, holding messages that arrive later; `0` clears that

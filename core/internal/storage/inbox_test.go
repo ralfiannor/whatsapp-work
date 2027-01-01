@@ -606,6 +606,45 @@ func TestInboxListsSnoozedConversations(t *testing.T) {
 	}
 }
 
+// Undoing a Done puts a message that was snoozed on its own back to sleep;
+// reopening everything wakes it.
+func TestUndoingDoneKeepsTheSnoozeOfSingleMessages(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	alice := "a@s.whatsapp.net"
+	must(t, st.EnsureChat(ctx, chat(alice, core.KindDirect, "A")))
+	var ids []int64
+	for i, id := range []string{"later", "waiting"} {
+		m := msg(id, alice, alice, false, now+int64(i), "hello")
+		if _, err := st.InsertMessage(ctx, &m); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, m.ID)
+	}
+	must(t, st.SetMessageSnoozed(ctx, ids[0], now+86400))
+	must(t, st.SetChatDone(ctx, alice, true))
+	if next, err := st.NextSnoozeExpiry(ctx, now); err != nil || next != 0 {
+		t.Fatalf("a done message still has a wake-up time: %d, %v", next, err)
+	}
+
+	must(t, st.ReopenChatSince(ctx, alice, now))
+	inbox, err := st.Inbox(ctx, now, 50)
+	must(t, err)
+	if len(inbox.Direct) != 1 || inbox.Direct[0].Count != 1 || len(inbox.Snoozed) != 1 ||
+		inbox.Snoozed[0].Until != now+86400 {
+		t.Fatalf("after undo: direct %+v, snoozed %+v", inbox.Direct, inbox.Snoozed)
+	}
+
+	must(t, st.SetChatDone(ctx, alice, true))
+	must(t, st.SetChatDone(ctx, alice, false))
+	inbox, err = st.Inbox(ctx, now, 50)
+	must(t, err)
+	if len(inbox.Direct) != 1 || inbox.Direct[0].Count != 2 || len(inbox.Snoozed) != 0 {
+		t.Fatalf("after reopening: direct %+v, snoozed %+v", inbox.Direct, inbox.Snoozed)
+	}
+}
+
 // Undoing a Done must not bring back what was done in the chat before it.
 func TestReopenChatSinceReopensOnlyThatDone(t *testing.T) {
 	st := openTestStore(t)

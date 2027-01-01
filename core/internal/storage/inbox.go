@@ -22,8 +22,8 @@ func (s *Store) SetMessageDone(ctx context.Context, rowID int64, done bool) erro
 	return s.upsertLocalState(ctx, rowID, func(set *localStateSet) {
 		set.done, set.doneSet = &done, true
 		set.doneAt, set.doneAtSet = doneAt, true
-		// Done settles a snooze, as SetChatDone does: a leftover deadline
-		// would keep a reopened item hidden.
+		// Done settles a snooze: a leftover deadline would keep a reopened
+		// item hidden.
 		var none int64
 		set.snoozed, set.snoozedSet = &none, true
 	})
@@ -467,7 +467,9 @@ func (s *Store) SetChatDone(ctx context.Context, jid string, done bool) error {
 		ON CONFLICT (message_id) DO UPDATE SET
 			done = excluded.done,
 			done_at = excluded.done_at,
-			snoozed_until = NULL`,
+			-- A done row is hidden anyway. Keeping its own snooze lets Undo
+			-- (ReopenChatSince) bring back exactly what was there.
+			snoozed_until = CASE WHEN excluded.done THEN snoozed_until END`,
 		done, doneAt, jid, done); err != nil {
 		return fmt.Errorf("storage: chat done: %w", err)
 	}
