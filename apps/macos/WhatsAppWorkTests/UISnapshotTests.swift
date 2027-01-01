@@ -31,6 +31,45 @@ final class UISnapshotTests: XCTestCase {
         try await renderPanels(into: folder)
     }
 
+    /// Main-thread cost of the transcript, for comparing two revisions on the
+    /// same kind of machine: opening a full window of rows, and applying one
+    /// more message to it. Printed, not asserted — CI machines vary too much.
+    func testMeasureTranscript() async throws {
+        guard ProcessInfo.processInfo.environment["WW_UI_SNAPSHOTS"]?.isEmpty == false else {
+            throw XCTSkip("Set WW_UI_SNAPSHOTS to measure the transcript")
+        }
+        let state = try await openState(chat: Fixture.group)
+        let rows = Fixture.manyMessages(300)
+        let window = makeWindow(NSHostingView(rootView: RootView().environmentObject(state)), size: Self.regular)
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .seconds(1))
+
+        func cost(_ change: () -> Void) -> Double {
+            let start = CFAbsoluteTimeGetCurrent()
+            change()
+            // Two passes: SwiftUI commits the change, then List lays out rows.
+            for _ in 0..<2 {
+                RunLoop.main.run(until: Date())
+                window.contentView?.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+            }
+            return (CFAbsoluteTimeGetCurrent() - start) * 1_000
+        }
+        var open: [Double] = []
+        var append: [Double] = []
+        for round in 0..<12 {
+            _ = cost { state.messagesByChat[Fixture.group] = [] }
+            open.append(cost { state.messagesByChat[Fixture.group] = Array(rows.prefix(200)) })
+            for extra in 0..<5 {
+                let index = 200 + (round * 5 + extra) % 100
+                append.append(cost { state.messagesByChat[Fixture.group]?.append(rows[index]) })
+            }
+        }
+        window.close()
+        func median(_ values: [Double]) -> String { String(format: "%.1f ms", values.sorted()[values.count / 2]) }
+        print("WW-MEASURE open 200 rows: \(median(open)) · append 1 row: \(median(append))")
+    }
+
     // MARK: scenes
 
     private func renderLogin(into folder: URL) async throws {
@@ -142,16 +181,8 @@ final class UISnapshotTests: XCTestCase {
                         appearance: NSAppearance.Name? = nil, into folder: URL,
                         change: (() -> Void)? = nil) async throws {
         let host = NSHostingView(rootView: view)
-        let content = size ?? host.fittingSize
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: content),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
+        let window = makeWindow(host, size: size ?? host.fittingSize)
         if let appearance { window.appearance = NSAppearance(named: appearance) }
-        window.contentView = host
-        window.setContentSize(content)
         window.center()
         window.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .seconds(1.2))
@@ -167,6 +198,18 @@ final class UISnapshotTests: XCTestCase {
         window.orderOut(nil)
         window.contentView = nil
         window.close()
+    }
+
+    private func makeWindow(_ host: NSView, size: NSSize) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.contentView = host
+        window.setContentSize(size)
+        return window
     }
 
     private func save(_ window: NSWindow, as name: String, into folder: URL) throws {
@@ -318,6 +361,25 @@ private enum Fixture {
         },
         message(112, group, ann, 120, "@254700000099 can you confirm the window?", mentioned: [own]),
     ]
+
+    /// A long, varied transcript for the render measurement.
+    static func manyMessages(_ count: Int) -> [Message] {
+        (0..<count).map { index in
+            let sender = [ann, ben, chloe, own, unnamed][index % 5]
+            let text = "Message \(index): " + String(repeating: "words that wrap over the line ", count: index % 7)
+            return message(Int64(10_000 + index), group, sender, Int64((count - index) * 400), text,
+                           mentioned: index % 17 == 0 ? [own] : nil) {
+                if index % 6 == 0 {
+                    $0.reactions = [Reaction(reactor_jid: own, emoji: "👍"), Reaction(reactor_jid: ann, emoji: "❤️")]
+                }
+                if index % 9 == 0 {
+                    $0.reply_to_id = "FIXTURE\(10_000 + index - 1)"
+                    $0.reply_to_sender = ben
+                    $0.quoted_text = "An earlier message"
+                }
+            }
+        }
+    }
 
     static let directMessages: [Message] = [
         message(201, ann, ann, day + 500, "Did the invoice go out?"),
