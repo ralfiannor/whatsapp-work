@@ -13,6 +13,27 @@ BUILD="$(sed -n 's/^ *CURRENT_PROJECT_VERSION: *"\(.*\)"$/\1/p' "$MAC/project.ym
 [ -n "$VERSION" ] && [ -n "$BUILD" ] || {
   echo "release: MARKETING_VERSION / CURRENT_PROJECT_VERSION not found in project.yml" >&2; exit 1; }
 
+# The published tag must name the code that was built, and CI must have seen
+# it. Checked first: the build takes minutes.
+cd "$ROOT"
+COMMIT="$(git rev-parse HEAD)"
+[ -z "$(git status --porcelain)" ] || {
+  echo "release: the working tree has changes; commit or remove them first" >&2; exit 1; }
+git fetch --quiet --tags origin main
+git merge-base --is-ancestor "$COMMIT" origin/main || {
+  echo "release: $COMMIT is not on origin/main yet" >&2; exit 1; }
+! git rev-parse --quiet --verify "refs/tags/v$VERSION" >/dev/null || {
+  echo "release: v$VERSION exists already; raise MARKETING_VERSION" >&2; exit 1; }
+grep -qF "## [$VERSION]" CHANGELOG.md || {
+  echo "release: CHANGELOG.md has no section for $VERSION" >&2; exit 1; }
+LAST="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+if [ -n "$LAST" ]; then
+  LAST_BUILD="$(git show "$LAST:apps/macos/project.yml" |
+    sed -n 's/^ *CURRENT_PROJECT_VERSION: *"\(.*\)"$/\1/p')"
+  [ "$BUILD" -gt "${LAST_BUILD:-0}" ] || {
+    echo "release: CURRENT_PROJECT_VERSION $BUILD is not above $LAST_BUILD ($LAST)" >&2; exit 1; }
+fi
+
 "$ROOT/scripts/build-core.sh"
 if xcodebuild -version >/dev/null 2>&1; then
   if command -v xcodegen >/dev/null; then (cd "$MAC" && xcodegen generate); fi
@@ -55,4 +76,4 @@ echo "Built and signed WhatsApp Work $VERSION:"
 echo "  $DMG"
 echo "  $DMG.sig"
 echo "Publish (the updater needs BOTH files on the release):"
-echo "  gh release create v$VERSION \"$DMG\" \"$DMG.sig\" --title \"WhatsApp Work $VERSION\" --generate-notes"
+echo "  gh release create v$VERSION \"$DMG\" \"$DMG.sig\" --target $COMMIT --title \"WhatsApp Work $VERSION\" --notes-file <notes.md>"

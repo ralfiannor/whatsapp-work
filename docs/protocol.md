@@ -11,7 +11,8 @@ until 1.0; `GET /healthz` reports the version for diagnostics.
 ## Errors
 
 Non-2xx responses carry `{"error": {"code": "not_found", "message": "..."}}`.
-Codes: `bad_request` · `unauthorized` · `not_found` · `conflict` · `internal`.
+Codes: `bad_request` · `unauthorized` · `not_found` · `conflict` · `pin_limit` ·
+`too_large` · `internal`.
 
 ## Endpoints
 
@@ -154,7 +155,7 @@ GET /groups/{jid}/members
 
 GET /contacts/{jid}/profile
 → 200 {"jid":"…","lid":"…"?,"full_name":"…","push_name":"…",
-        "business_name":"…","avatar":{"id":"…","url":"…"}?}
+        "business_name":"…","role":"admin|member"?,"picture_url":"…"?}
 
 GET /contacts/{jid}/identity    // reserved: PN↔LID mapping probe (unused by
 → 200 {"jid":"…","lid":"…"?}     // the app today; treat as diagnostic)

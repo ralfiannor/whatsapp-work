@@ -32,6 +32,29 @@ jobs:
       - name: Race
         run: go test -race ./internal/app ./internal/whatsapp ./internal/storage ./internal/ipc
 
+  # What scripts/release.sh builds on a Mac without Xcode: optimised, both
+  # architectures, with the compiler named in docs/releasing.md.
+  release-build:
+    name: Release build
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - name: Build sidecar
+        run: ./scripts/build-core.sh
+      - name: Build app
+        run: |
+          APP="$RUNNER_TEMP/WhatsApp Work.app"
+          ./scripts/build-app-clt.sh "$APP"
+          codesign --verify --deep --strict "$APP"
+          for binary in "$APP/Contents/MacOS/"*; do lipo "$binary" -verify_arch arm64 x86_64; done
+          "$APP/Contents/MacOS/whatsapp-core" -version
+
   app:
     name: macOS app
     runs-on: macos-15

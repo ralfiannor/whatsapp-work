@@ -49,6 +49,7 @@ type fakeWA struct {
 	pins       []pinCall
 	settingErr error
 	logouts    int
+	logoutErr  error
 	links      int
 	loggedIn   bool
 	// usync directory answers (jid -> verified business name).
@@ -86,9 +87,9 @@ func (f *fakeWA) Connect(ctx context.Context) error { return nil }
 func (f *fakeWA) Disconnect()                       {}
 func (f *fakeWA) Logout(ctx context.Context) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.logouts++
-	f.mu.Unlock()
-	return nil
+	return f.logoutErr
 }
 func (f *fakeWA) LoggedIn() bool { return f.loggedIn }
 func (f *fakeWA) OwnJID() string { return me }

@@ -51,7 +51,12 @@ func normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 			if evt.Info.Chat.Server == types.GroupServer {
 				// Only group admins delete for others; in a direct chat the
 				// sender of the revoke is the author, whatever the key says.
-				part = participantOr(target, part)
+				// The key is encrypted, so the server cannot check it: any
+				// member could name someone else's message there. The stanza
+				// of a live admin revoke says what it is.
+				if source != "live" || m.FromMe || evt.Info.Edit == types.EditAttributeAdminRevoke {
+					part = participantOr(target, part)
+				}
 			}
 			if p, err := types.ParseJID(part); err == nil && !p.IsEmpty() {
 				part = p.ToNonAD().String()
@@ -96,7 +101,7 @@ func normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 				ChatJID:         m.ChatJID,
 				TargetMessageID: rm.GetKey().GetID(),
 				ReactorJID:      m.SenderJID,
-				Emoji:           rm.GetText(),
+				Emoji:           truncateRunes(rm.GetText(), maxReactionRunes),
 				Timestamp:       m.Timestamp,
 			},
 		}, nil
@@ -104,8 +109,11 @@ func normalize(myJIDs []string, evt *events.Message, source string, lidToPN map[
 
 	// Add-ons act on another message; as rows of their own they would count as
 	// unread and reach the inbox.
-	if msg.GetPollUpdateMessage() != nil || msg.GetPinInChatMessage() != nil ||
-		msg.GetKeepInChatMessage() != nil || msg.GetEncReactionMessage() != nil {
+	if msg.GetPollUpdateMessage() != nil || msg.GetPollAddOptionMessage() != nil ||
+		msg.GetPinInChatMessage() != nil || msg.GetKeepInChatMessage() != nil ||
+		msg.GetEncReactionMessage() != nil || msg.GetEncCommentMessage() != nil ||
+		msg.GetEncEventResponseMessage() != nil ||
+		msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT {
 		return ignore, nil
 	}
 
@@ -502,6 +510,7 @@ func fillReply(ci *waE2E.ContextInfo, m *core.Message, myJIDs []string) {
 const (
 	maxTextRunes    = 65_536 // WhatsApp's own text cap; hostile servers can exceed it
 	maxMentionEntries = 32
+	maxReactionRunes  = 32 // one emoji, with every modifier and joiner
 	// Timestamp window: from before WhatsApp existed (2009-01-01; history
 	// goes back years and must keep its real dates) to a fixed future bound.
 	minSaneTS int64 = 1_230_768_000

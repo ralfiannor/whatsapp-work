@@ -124,6 +124,45 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("work/0.2.0/update.dmg").path))
     }
 
+    /// A cleaning tool emptied the caches while the update waited for a quit.
+    func testDamagedStagedUpdateKeepsTheInstalledAppAndIsNotPromisedAgain() async throws {
+        defer { UserDefaults.standard.removeObject(forKey: UpdateManager.failedInstallKey) }
+        let key = Curve25519.Signing.PrivateKey()
+        let installed = try makeInstalledApp()
+        let image = try makeImage(bundleID: bundleID, version: "0.2.0")
+        let fetch = FetchStub([feed: releaseJSON(tag: "v0.2.0"), imageURL: image,
+                               signatureURL: sign(image, with: key)])
+        let updater = UpdateManager(configuration: configuration(key, installed), fetch: fetch.fetch)
+        await updater.checkNow(userInitiated: false)
+        XCTAssertEqual(updater.status, .ready("0.2.0"))
+        let staged = root.appendingPathComponent("work/0.2.0/WhatsApp Work.app")
+        let binaries = staged.appendingPathComponent("Contents/MacOS")
+        for file in try FileManager.default.contentsOfDirectory(at: binaries, includingPropertiesForKeys: nil) {
+            try FileManager.default.removeItem(at: file)
+        }
+
+        updater.installPendingUpdate()
+
+        XCTAssertEqual(try version(of: installed), "0.1.0")
+        let next = UpdateManager(configuration: configuration(key, installed), fetch: fetch.fetch)
+        await next.checkNow(userInitiated: false)
+        XCTAssertEqual(next.status, .manualOnly("0.2.0", URL(string: "https://example.invalid/releases/tag/v0.2.0")!))
+        await next.checkNow(userInitiated: true)
+        XCTAssertEqual(next.status, .ready("0.2.0"), "asking for it tries again")
+        next.installPendingUpdate()
+        XCTAssertEqual(try version(of: installed), "0.2.0")
+        XCTAssertNil(UserDefaults.standard.string(forKey: UpdateManager.failedInstallKey))
+    }
+
+    func testUpdateForANewerSystemIsRefused() throws {
+        let app = root.appendingPathComponent("New.app", isDirectory: true)
+        try makeApp(at: app, bundleID: bundleID, version: "0.2.0", minimumSystem: "99.0")
+        XCTAssertThrowsError(try UpdateManager.validate(app: app, bundleIdentifier: bundleID,
+                                                        version: AppVersion("0.2.0")!)) {
+            XCTAssertEqual($0 as? UpdateError, .needsNewerSystem("99.0"))
+        }
+    }
+
     func testBadSignatureNeverStagesOrInstalls() async throws {
         let installed = try makeInstalledApp()
         let image = try makeImage(bundleID: bundleID, version: "0.2.0")
@@ -258,7 +297,7 @@ final class UpdateManagerTests: XCTestCase {
         return try Data(contentsOf: dmg)
     }
 
-    private func makeApp(at app: URL, bundleID: String, version: String) throws {
+    private func makeApp(at app: URL, bundleID: String, version: String, minimumSystem: String = "14.5") throws {
         let fm = FileManager.default
         let macOS = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
         try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
@@ -268,6 +307,7 @@ final class UpdateManagerTests: XCTestCase {
             "CFBundleShortVersionString": version,
             "CFBundleExecutable": "Fake",
             "CFBundlePackageType": "APPL",
+            "LSMinimumSystemVersion": minimumSystem,
         ]
         try info.write(to: app.appendingPathComponent("Contents/Info.plist"))
         try UpdateManager.run("/usr/bin/codesign", ["--force", "--sign", "-", app.path])

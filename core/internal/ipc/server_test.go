@@ -34,7 +34,18 @@ const (
 )
 
 // fakeWA is a minimal in-memory core.WAClient for transport tests.
-type fakeWA struct{ evCh chan core.RawEvent }
+type fakeWA struct {
+	evCh chan core.RawEvent
+	// slow, when set, is the time WhatsApp takes for the calls below.
+	slow func(ctx context.Context) error
+}
+
+func (f *fakeWA) wait(ctx context.Context) error {
+	if f.slow == nil {
+		return nil
+	}
+	return f.slow(ctx)
+}
 
 func (f *fakeWA) Connect(ctx context.Context) error { return nil }
 func (f *fakeWA) Disconnect()                       {}
@@ -46,16 +57,16 @@ func (f *fakeWA) MarkRead(ctx context.Context, chat, sender string, ids []string
 	return nil
 }
 func (f *fakeWA) React(ctx context.Context, chat string, target core.MessageRef, emoji string) error {
-	return nil
+	return f.wait(ctx)
 }
 func (f *fakeWA) RevokeMessage(ctx context.Context, chat, id string) error {
-	return nil
+	return f.wait(ctx)
 }
 func (f *fakeWA) SetChatMute(ctx context.Context, chat string, until int64) error {
-	return nil
+	return f.wait(ctx)
 }
 func (f *fakeWA) SetChatPinned(ctx context.Context, chat string, pinned bool) error {
-	return nil
+	return f.wait(ctx)
 }
 func (f *fakeWA) ProfilePicture(ctx context.Context, jid string) (string, error) {
 	return "", nil // no picture in tests
@@ -89,6 +100,7 @@ func (f *fakeWA) StartQRLogin(ctx context.Context) error {
 type env struct {
 	t    *testing.T
 	srv  *httptest.Server
+	wa   *fakeWA
 	api  *app.App
 	disp *events.Dispatcher
 }
@@ -112,7 +124,7 @@ func newEnv(t *testing.T) *env {
 	s := ipc.New(a, d, token, "0.1.0-test", nil)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
-	return &env{t: t, srv: ts, api: a, disp: d}
+	return &env{t: t, srv: ts, wa: fw, api: a, disp: d}
 }
 
 func (e *env) do(method, path, body string, authed bool) (int, map[string]any) {

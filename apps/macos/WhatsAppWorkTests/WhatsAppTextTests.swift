@@ -133,4 +133,19 @@ final class WhatsAppTextTests: XCTestCase {
         XCTAssertEqual(styledWhatsAppRuns("*https://example.com/_a_*"),
                        [WARun(text: "https://example.com/_a_", style: .bold)])
     }
+
+    #if canImport(Darwin)
+    /// Anybody can send a message; a click must not mount a server or run a
+    /// shortcut.
+    func testOnlyPagesMailAndChatsAreLinks() {
+        func links(_ text: String) -> [String] {
+            IRCLineText.linkPieces(text).compactMap { $0.1?.scheme }
+        }
+        XCTAssertEqual(links("see https://example.com and mail info@example.com"), ["https", "mailto"])
+        XCTAssertEqual(links("whatsapp://send?phone=254700000001"), ["whatsapp"])
+        for text in ["smb://example.com/share", "file:///etc/hosts", "shortcuts://run-shortcut?name=x"] {
+            XCTAssertEqual(links(text), [], text)
+        }
+    }
+    #endif
 }

@@ -8,6 +8,7 @@ package storage_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -681,5 +682,44 @@ func TestReopenChatSinceReopensOnlyThatDone(t *testing.T) {
 	}
 	if err := st.ReopenChatSince(ctx, "404@s.whatsapp.net", since); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("unknown chat: %v, want ErrNotFound", err)
+	}
+}
+
+// A work group holds messages that never were in the inbox. Done must not
+// touch them, or Undo puts all of them there.
+func TestDoneInWorkGroupLeavesOldMessagesAlone(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	group := "120363000000000001@g.us"
+	must(t, st.EnsureChat(ctx, chat(group, core.KindGroup, "Sample AC Service")))
+	insert := func(id string, ts int64) {
+		m := msg(id, group, "254700000001@s.whatsapp.net", false, ts, id)
+		if _, err := st.InsertMessage(ctx, &m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 20 {
+		insert(fmt.Sprintf("old%d", i), now-86400*30+int64(i))
+	}
+	must(t, st.MarkChatRead(ctx, group, now-86400*20))
+	must(t, st.SetChatWork(ctx, group, true))
+	insert("new1", now-20)
+	insert("new2", now-10)
+	items := func() int {
+		inbox, err := st.Inbox(ctx, now+5, 50)
+		must(t, err)
+		n := 0
+		for _, c := range inbox.WorkGroups {
+			n += c.Count
+		}
+		return n
+	}
+	before := items()
+	must(t, st.SetChatDone(ctx, group, true))
+	done := items()
+	must(t, st.ReopenChatSince(ctx, group, now))
+	if after := items(); before != 2 || done != 0 || after != 2 {
+		t.Fatalf("items before, after Done, after Undo = %d, %d, %d; want 2, 0, 2", before, done, after)
 	}
 }

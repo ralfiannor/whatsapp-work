@@ -109,7 +109,11 @@ func New(ctx context.Context, dataDir string, lg *slog.Logger) (*Client, error) 
 		return nil, fmt.Errorf("whatsapp: secure session db: %w", err)
 	}
 	dsn := path +
-		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
+		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)" +
+		// Overwrite what is deleted: the retry store holds the text of sent
+		// messages for a week, and a logout has to take it along
+		// (clearSessionLog does the rest).
+		"&_pragma=secure_delete(ON)"
 	// whatsmeow internal logging stays at warn: it can be chatty, and this
 	// app's policy is to never risk logging conversation content.
 	waLog := warnAdapter{lg.With("lib", "whatsmeow")}
@@ -125,6 +129,12 @@ func New(ctx context.Context, dataDir string, lg *slog.Logger) (*Client, error) 
 	dev, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("whatsapp: first device: %w", err)
+	}
+	if dev.ID == nil {
+		// Unlinked from the phone, or cut short in the middle of a logout.
+		if err := clearSessionLog(ctx, sessDB); err != nil {
+			lg.Warn("whatsapp: session log", "err", err)
+		}
 	}
 
 	// Pairing identity: mimic WhatsApp Web (Chrome). whatsmeow's defaults
@@ -189,6 +199,10 @@ func (c *Client) useDevice(dev *store.Device) {
 	// does that (5 s after the retry receipt, cancelled if the sender's copy
 	// lands first) with this flag on. Off by default.
 	cli.AutomaticMessageRerequestFromPhone = true
+	// The other direction: a recipient who cannot decrypt our message asks for
+	// it again, often after we were restarted. In memory only the last 256
+	// are kept, and the recipient stays at "Waiting for this message".
+	cli.UseRetryMessageStore = true
 	cli.AddEventHandler(c.onEvent)
 	c.mu.Lock()
 	c.cli, c.dev = cli, dev
@@ -257,6 +271,9 @@ func (c *Client) renewDevice() {
 	}
 	old.RemoveEventHandlers()
 	go old.Disconnect() // may wait for a dial in progress
+	if err := clearSessionLog(context.Background(), c.sessDB); err != nil {
+		c.log.Warn("whatsapp: session log", "err", err)
+	}
 	c.useDevice(c.container.NewDevice())
 	c.mu.Lock()
 	c.deviceGone = false
@@ -278,6 +295,37 @@ func (c *Client) Events() <-chan core.RawEvent { return c.evCh }
 // emit forwards a normalized event to the ingest loop. Blocking is preferred
 // over dropping protocol events; the 5 s timeout turns a wedged ingest into a
 // loud error instead of silent data loss.
+// emitHistory queues a history batch. Unlike emit it waits for as long as it
+// takes: whatsmeow hands history over on a goroutine of its own, and a batch
+// dropped here is a conversation without its past.
+func (c *Client) emitHistory(ev core.RawEvent) {
+	select {
+	case c.evCh <- ev:
+	case <-c.bg.Done():
+	}
+}
+
+// announceName tells the server our push name, without showing us online.
+// Until a client has done that, people who have not saved our number see "-"
+// as the sender.
+func (c *Client) announceName() {
+	if c.device().PushName == "" {
+		return // comes with the first app-state sync
+	}
+	if err := c.client().SendPresence(c.bg, types.PresenceUnavailable); err != nil {
+		c.log.Warn("whatsapp: announce push name", "err", err)
+	}
+}
+
+// pushName is the name a sender gave themselves. WhatsApp sends "-" for
+// people without one.
+func pushName(name string) string {
+	if name == "-" {
+		return ""
+	}
+	return name
+}
+
 func (c *Client) emit(ev core.RawEvent) {
 	select {
 	case c.evCh <- ev:
@@ -394,6 +442,19 @@ func (c *Client) Disconnect() {
 	}
 }
 
+// clearSessionLog empties session.db-wal. What is deleted is overwritten in
+// new pages of that file, while the old ones stay readable further up.
+func clearSessionLog(ctx context.Context, db *sql.DB) error {
+	var busy, pages, copied int
+	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &pages, &copied); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return errors.New("session.db is in use")
+	}
+	return nil
+}
+
 // Logout removes the session server-side and deletes local session data.
 // Without a session (the phone already unlinked us) there is nothing left to
 // remove, and the caller still gets to wipe its own data.
@@ -412,6 +473,11 @@ func (c *Client) Logout(ctx context.Context) error {
 		// account may be ingested any more.
 		cli.RemoveEventHandlers()
 		c.forgetDevice()
+		// Failing is no reason to report the logout as failed: the next start
+		// without a session tries again.
+		if err := clearSessionLog(context.WithoutCancel(ctx), c.sessDB); err != nil {
+			c.log.Warn("whatsapp: session log", "err", err)
+		}
 	}
 	c.setState(core.StateLoggedOut, "logout")
 	return nil
@@ -593,7 +659,7 @@ func (c *Client) SendMedia(ctx context.Context, chatJID string, data []byte, mim
 	if err != nil || to.IsEmpty() {
 		return core.SendAck{}, nil, fmt.Errorf("whatsapp: bad chat jid %q", chatJID)
 	}
-	mediaType, kind := mediaTypeFor(mime)
+	mediaType, kind := mediaTypeFor(mime, caption)
 	if mediaType == "" {
 		return core.SendAck{}, nil, fmt.Errorf("whatsapp: unsupported media type %q", mime)
 	}
@@ -669,17 +735,25 @@ func mediaMessage(kind string, up whatsmeow.UploadResponse, mime, filename, capt
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, MediaKey: up.MediaKey,
 			FileLength: &up.FileLength, FileName: &filename, Caption: &caption, ContextInfo: ci,
 		}
-		return &waE2E.Message{DocumentMessage: x}, x
+		msg := &waE2E.Message{DocumentMessage: x}
+		if caption != "" {
+			// Official clients put a document with a caption in this envelope.
+			msg = &waE2E.Message{DocumentWithCaptionMessage: &waE2E.FutureProofMessage{Message: msg}}
+		}
+		return msg, x
 	}
 }
 
-func mediaTypeFor(mime string) (whatsmeow.MediaType, string) {
+// mediaTypeFor picks the message kind for a file sent with caption.
+func mediaTypeFor(mime, caption string) (whatsmeow.MediaType, string) {
 	switch {
 	case strings.HasPrefix(mime, "image/"):
 		return whatsmeow.MediaImage, "image"
 	case strings.HasPrefix(mime, "video/"):
 		return whatsmeow.MediaVideo, "video"
-	case strings.HasPrefix(mime, "audio/"):
+	case strings.HasPrefix(mime, "audio/") && caption == "":
+		// Audio has no caption on the wire, and the recipient never saw the
+		// text. With one it goes as a document, which carries both.
 		return whatsmeow.MediaAudio, "audio"
 	default:
 		return whatsmeow.MediaDocument, "document"
@@ -1013,6 +1087,10 @@ func (c *Client) onEvent(raw any) {
 		c.setState(core.StateConnected, "")
 		c.emitContacts()
 		c.emitChatSettings()
+		go c.announceName()
+
+	case *events.PushNameSetting:
+		go c.announceName()
 
 	case *events.Disconnected:
 		if c.LoggedIn() {
@@ -1082,10 +1160,11 @@ func (c *Client) onEvent(raw any) {
 		// One contact row per (sender, name): offline catch-up replays the
 		// same senders many times and a full row per message just floods
 		// ingest. History-blob pushnames are handled in ConvertHistory.
-		if inc.Kind == core.IncomingNew && !inc.Message.FromMe && evt.Info.PushName != "" &&
-			c.notePush(inc.Message.SenderJID, evt.Info.PushName) {
+		name := pushName(evt.Info.PushName)
+		if inc.Kind == core.IncomingNew && !inc.Message.FromMe && name != "" &&
+			c.notePush(inc.Message.SenderJID, name) {
 			c.emit(core.EventContacts{Contacts: []core.Contact{{
-				JID: inc.Message.SenderJID, PushName: evt.Info.PushName,
+				JID: inc.Message.SenderJID, PushName: name,
 			}}})
 		}
 
@@ -1096,6 +1175,9 @@ func (c *Client) onEvent(raw any) {
 		// Emit BOTH identity forms: raw sender may be the LID while the
 		// transcript renders the phone JID (canonicalization) — a name row
 		// stored under only one form never resolves for the other.
+		if pushName(evt.NewPushName) == "" {
+			return
+		}
 		cts := []core.Contact{{JID: evt.JID.ToNonAD().String(), PushName: evt.NewPushName}}
 		if alt := evt.JIDAlt.ToNonAD(); !alt.IsEmpty() && alt.String() != evt.JID.ToNonAD().String() {
 			cts = append(cts, core.Contact{JID: alt.String(), PushName: evt.NewPushName})
@@ -1231,7 +1313,7 @@ func (c *Client) onHistorySync(evt *events.HistorySync) {
 	c.emit(core.EventSyncProgress{Stage: stage, Progress: float64(data.GetProgress())})
 
 	for _, ev := range ConvertHistory(c.ownJIDsCopy(), data, c.client().ParseWebMessage, c.ResolveLIDs(context.Background())) {
-		c.emit(ev)
+		c.emitHistory(ev)
 	}
 	// App state can arrive before the history that creates the chats.
 	if len(data.GetConversations()) > 0 {

@@ -528,6 +528,8 @@ actor APIClient {
     /// does not touch the session already made from it.
     private static func makeSlowSession(from cfg: URLSessionConfiguration) -> URLSession {
         cfg.timeoutIntervalForRequest = slowTimeout
+        // Six slow downloads, the system's limit, would hold up a send.
+        cfg.httpMaximumConnectionsPerHost = 16
         return URLSession(configuration: cfg)
     }
 

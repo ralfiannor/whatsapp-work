@@ -15,6 +15,14 @@ enum DisplayDate {
     private static let weekdayDayMonthYear = formatter("EEE d MMM yyyy")
     private static let fullDate = formatter("EEEE, d MMMM yyyy")
 
+    /// A formatter keeps the time zone it was made in. Call this after the
+    /// Mac has moved to another.
+    static func adoptTimeZone(_ zone: TimeZone = .current) {
+        for f in [clock, weekday, dayMonth, dayMonthYear, weekdayDayMonth, weekdayDayMonthYear, fullDate] {
+            f.timeZone = zone
+        }
+    }
+
     private static func formatter(_ format: String, locale: Locale = .current) -> DateFormatter {
         let f = DateFormatter()
         f.locale = locale
@@ -83,10 +91,18 @@ enum MediaText {
         case "audio": return "Audio message"
         case "sticker": return "Sticker"
         case "document":
-            guard let filename, !filename.isEmpty else { return "Document" }
-            return filename
+            guard let name = filename.map(plainName), !name.isEmpty else { return "Document" }
+            return name
         default: return "Message"
         }
+    }
+
+    /// A file name without the invisible characters that turn the writing
+    /// direction: with them "invoice\u{202E}fdp.command" reads as a PDF.
+    static func plainName(_ filename: String) -> String {
+        String(String.UnicodeScalarView(filename.unicodeScalars.filter {
+            !(0x202A...0x202E).contains($0.value) && !(0x2066...0x2069).contains($0.value) && $0.value >= 0x20
+        }))
     }
 
     static func size(_ bytes: Int64) -> String {
@@ -143,6 +159,18 @@ enum TranscriptTextSize {
 
     static func bigger(_ size: Double) -> Double { min(range.upperBound, size + 1) }
     static func smaller(_ size: Double) -> Double { max(range.lowerBound, size - 1) }
+}
+
+/// What the user is asked about before the app quits; nil when nothing is lost.
+enum QuitWarning {
+    static func text(messages: Int, sendingFile: Bool, syncing: Bool = false) -> String? {
+        var lines: [String] = []
+        if messages == 1 { lines.append("One message has not been sent. Quitting deletes it.") }
+        if messages > 1 { lines.append("\(messages) messages have not been sent. Quitting deletes them.") }
+        if sendingFile { lines.append("A file is still being sent.") }
+        if syncing { lines.append("Your history is still syncing. Messages that have not arrived yet may stay missing on this Mac.") }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
 }
 
 /// A phone number typed into search: 8–15 digits, optionally with "+",

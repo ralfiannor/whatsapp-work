@@ -49,7 +49,24 @@ offline-first. No Electron, no WebView, no Chromium.
 - **Light** — idle ≈ 0% CPU, sidecar ~38 MB RSS on a 500k-message account
   ([measured](docs/performance-audit-2026-08.md))
 
+## Install
+
+1. Download `WhatsAppWork-<version>-universal.dmg` from the
+   [latest release](https://github.com/ralfiannor/whatsapp-work/releases/latest),
+   open it and drag **WhatsApp Work** to `Applications`. It needs macOS 14.5
+   or later, on Intel or Apple silicon.
+2. Open it. There is no Apple Developer ID yet, so macOS blocks the first
+   launch. Go to **System Settings ▸ Privacy & Security**, scroll down and
+   click **Open Anyway**. On macOS 14, Control-click the app and choose
+   **Open** instead. Either way it is asked once.
+3. Scan the QR code with WhatsApp on your phone: **Settings ▸ Linked Devices**.
+
+After that the app updates itself: click **Restart** in the sidebar when it
+says a version is ready.
+
 ## Requirements
+
+To build it yourself:
 
 - macOS 14.5+
 - Xcode 16.2 + [xcodegen](https://github.com/yonaskolb/XcodeGen)

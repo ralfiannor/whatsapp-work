@@ -145,4 +145,12 @@ final class IRCPaletteTests: XCTestCase {
         func linear(_ v: Double) -> Double { v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
         return 0.2126 * linear(c.red) + 0.7152 * linear(c.green) + 0.0722 * linear(c.blue)
     }
+
+    func testTimesFollowAMoveToAnotherTimeZone() throws {
+        defer { DisplayDate.adoptTimeZone() }
+        DisplayDate.adoptTimeZone(try XCTUnwrap(TimeZone(identifier: "Asia/Jakarta")))
+        XCTAssertEqual(DisplayDate.time(1_700_000_000), "05:13")
+        DisplayDate.adoptTimeZone(try XCTUnwrap(TimeZone(identifier: "Africa/Nairobi")))
+        XCTAssertEqual(DisplayDate.time(1_700_000_000), "01:13")
+    }
 }

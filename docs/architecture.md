@@ -62,7 +62,9 @@ Verified against the whatsmeow source in the module cache (see `core/go.mod` for
    a bearer token; UDS migration is a contained change in `ipc` + Swift transport later.
 5. **Logout wipes local data.** Simplest correct privacy default for v0.1 (session deleted, app DB
    cleared); refine to "keep history" opt-in later. Linking a different account wipes the previous
-   account's data too; linking the same one again keeps it.
+   account's data too; linking the same one again keeps it. The wipe vacuums `app.db` and truncates
+   its WAL, because deleted rows stay readable in the file otherwise. A mark in `app_settings` is set
+   before the session is removed, so that a wipe cut short is finished at the next start.
 6. **Unread counts derived locally** (see R8) rather than trusting any server-side count.
 
 ---
@@ -164,6 +166,8 @@ Summary here; full DDL and rationale in docs/schema.md.
 - FS: data dir `0700`, DB files `0600`. Session file is a credential (R12: encryption later).
 - Local notes (`Notes/notes.json`, `0700`/`0600`) are read and written by the Swift app only. No
   IPC endpoint carries them, so note text can never reach the core or WhatsApp.
+- Unsent drafts (`drafts.json`, `0600`) are written by the Swift app when it quits, and deleted when
+  it has read them or the account logs out.
 - No telemetry. If ever added: opt-in, no conversation data.
 
 ## 6. Swift ↔ Go sidecar lifecycle contract
@@ -179,10 +183,12 @@ Spawn (Swift) → Handshake → Serve → Shutdown:
 3. **Single instance.** Core takes `flock` on `<data-dir>/core.lock`; second instance exits with
    code 2. Swift treats exit 2 as "stale core running": offer kill or surface error.
 4. **Crash recovery (Swift).** `terminationHandler` → restart backoff 1s, 2s, 4s, 8s, …, cap 60s;
+   after the fourth exit in a row with code 3 (storage) the app stops and says why;
    reset after 5 min stable or by a restart the user asked for (READY alone does not reset it). UI shows "core restarting" state, keeps last-known data, refetches
    `/chats` after reconnect.
-5. **Shutdown.** App quit ⇒ Swift sends SIGTERM, waits ≤2 s, SIGKILL. Core on SIGTERM: close WS,
-   stop HTTP, disconnect WhatsApp, close DBs, exit 0.
+5. **Shutdown.** App quit ⇒ Swift sends SIGTERM, waits ≤6 s, SIGKILL. Core on SIGTERM: stop
+   downloads, finish open requests (≤2.5 s), disconnect WhatsApp (≤1 s), store the events already
+   received (≤1.5 s; WhatsApp does not send them again), close DBs, exit 0.
 6. **Sleep/wake.** Core relies on whatsmeow auto-reconnect; Swift pings `/healthz` on
    `NSWorkspace.wakeNotification`; if dead ⇒ normal crash-restart path.
 7. **Exit codes.** `0` clean · `2` lock held · `3` storage/DB fatal · `4` bad flags.

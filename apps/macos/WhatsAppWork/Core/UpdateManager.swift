@@ -91,6 +91,7 @@ enum UpdateError: LocalizedError, Equatable {
     case wrongBundle(String)
     case versionMismatch(expected: String, found: String)
     case codesignFailed
+    case needsNewerSystem(String)
     case toolFailed(String)
 
     var errorDescription: String? {
@@ -105,6 +106,7 @@ enum UpdateError: LocalizedError, Equatable {
         case .versionMismatch(let expected, let found):
             return "the update contains version \(found), not \(expected)"
         case .codesignFailed: return "the update's code signature is broken"
+        case .needsNewerSystem(let version): return "the update needs macOS \(version) or later"
         case .toolFailed(let tool): return "\(tool) failed while preparing the update"
         }
     }
@@ -119,7 +121,8 @@ final class UpdateManager: ObservableObject {
         /// Verified and staged; installs at quit or on Restart.
         case ready(String)
         /// Newer release, but this copy can't replace itself (read-only
-        /// location, App Translocation): offer the release page instead.
+        /// location, App Translocation, or it tried and failed): offer the
+        /// release page instead.
         case manualOnly(String, URL)
         case upToDate
         case failed(String)
@@ -163,6 +166,9 @@ final class UpdateManager: ObservableObject {
 
     /// A release image is ~20 MB; anything far past that is not ours.
     nonisolated static let maxImageBytes = 150 << 20
+    /// The version whose install failed at the last quit. Automatic checks
+    /// must not download it and promise it again every time.
+    nonisolated static let failedInstallKey = "updateFailedInstall"
     private static let checkInterval: Duration = .seconds(12 * 60 * 60)
 
     @Published private(set) var status: Status = .idle
@@ -223,7 +229,8 @@ final class UpdateManager: ObservableObject {
                 }
                 return
             }
-            guard Self.canReplace(configuration.installedAppURL) else {
+            let failedBefore = UserDefaults.standard.string(forKey: Self.failedInstallKey) == version
+            guard Self.canReplace(configuration.installedAppURL), userInitiated || !failedBefore else {
                 status = .manualOnly(version, release.pageURL)
                 if userInitiated {
                     onMessage?("WhatsApp Work \(version) is available — this copy can't update itself")
@@ -260,14 +267,27 @@ final class UpdateManager: ObservableObject {
         NSApp.terminate(nil)
     }
 
+    /// The quit was called off. A later one is not a restart.
+    func restartCancelled() { relaunchAfterInstall = false }
+
     /// Called while the app quits, after the core has stopped. Never throws
     /// at the user: a failed swap leaves the old app untouched and the next
     /// launch simply checks again.
     func installPendingUpdate() {
-        guard case .ready = status, let stagedApp, let configuration else { return }
+        guard case .ready(let version) = status, let expected = AppVersion(version),
+              let stagedApp, let configuration else { return }
         // A failed swap leaves the installed version in place. "Restart to
         // Update" must still reopen it — quitting for good is not a restart.
-        try? Self.swapInstall(staged: stagedApp, over: configuration.installedAppURL)
+        do {
+            // Again: it may have waited for days in a folder that cleaning
+            // tools empty, and the swap deletes the app that works.
+            try Self.validate(app: stagedApp, bundleIdentifier: configuration.bundleIdentifier,
+                              version: expected)
+            try Self.swapInstall(staged: stagedApp, over: configuration.installedAppURL)
+            UserDefaults.standard.removeObject(forKey: Self.failedInstallKey)
+        } catch {
+            UserDefaults.standard.set(version, forKey: Self.failedInstallKey)
+        }
         if relaunchAfterInstall {
             Self.reopenAfterExit(configuration.installedAppURL)
         }
@@ -355,6 +375,12 @@ final class UpdateManager: ObservableObject {
         guard AppVersion(foundVersion) == version else {
             throw UpdateError.versionMismatch(expected: version.description, found: foundVersion)
         }
+        let system = ProcessInfo.processInfo.operatingSystemVersion
+        if let needed = (info?["LSMinimumSystemVersion"] as? String).flatMap(AppVersion.init),
+           let current = AppVersion("\(system.majorVersion).\(system.minorVersion).\(system.patchVersion)"),
+           needed > current {
+            throw UpdateError.needsNewerSystem(needed.description)
+        }
         do {
             try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
         } catch {
@@ -383,7 +409,12 @@ final class UpdateManager: ObservableObject {
         // Different volumes: copy beside the target, then swap there.
         let sibling = target.deletingLastPathComponent()
             .appendingPathComponent(".\(target.lastPathComponent).update-\(UUID().uuidString)")
-        try run("/usr/bin/ditto", [staged.path, sibling.path])
+        do {
+            try run("/usr/bin/ditto", [staged.path, sibling.path])
+        } catch {
+            try? fm.removeItem(at: sibling) // a full disk must not keep half a copy
+            throw error
+        }
         guard renamex_np(sibling.path, target.path, UInt32(RENAME_SWAP)) == 0 else {
             let code = errno
             try? fm.removeItem(at: sibling)

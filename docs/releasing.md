@@ -23,6 +23,7 @@ verify against it.
    - The copied app must have the same bundle identifier and exactly the
      release's version, which rules out replaying an older signed image
      under a newer tag.
+   - Its `LSMinimumSystemVersion` must not be newer than this Mac's macOS.
    - It must pass `codesign --verify --deep --strict`.
 4. **Install.** The sidebar shows *“WhatsApp Work X is ready”* with
    **Restart**. The swap happens when the app quits, after the core has
@@ -33,20 +34,35 @@ verify against it.
    - **Restart** reopens the app after the swap. A plain quit installs
      without reopening.
 
+The staged app is validated once more right before the swap. If that or the
+swap fails, the installed app stays as it was.
+
 A copy that cannot replace itself (read-only location, App Translocation)
-shows **Download**, which opens the release page instead.
+shows **Download**, which opens the release page instead. So does a copy
+whose last install of that version failed; **Check for Updates…** tries
+again.
 
 ## Cutting a release
 
 ```bash
-# 1. Bump MARKETING_VERSION in apps/macos/project.yml (e.g. "0.2.0"),
-#    update CHANGELOG.md, commit.
-# 2. Build, package and sign:
+# 1. In apps/macos/project.yml raise MARKETING_VERSION (e.g. "0.2.0") and
+#    CURRENT_PROJECT_VERSION. In CHANGELOG.md turn [Unreleased] into
+#    [0.2.0] with the date and update the compare links at the bottom.
+#    Merge that to main and wait for CI on the merge commit.
+# 2. On that commit, build, package and sign:
 ./scripts/release.sh
-# 3. Publish BOTH files (the script prints this command):
+# 3. Publish BOTH files (the script prints this command). --target ties the
+#    tag to the commit that was built:
 gh release create v0.2.0 dist/WhatsAppWork-0.2.0-universal.dmg \
-  dist/WhatsAppWork-0.2.0-universal.dmg.sig --title "WhatsApp Work 0.2.0" --generate-notes
+  dist/WhatsAppWork-0.2.0-universal.dmg.sig --target <commit> \
+  --title "WhatsApp Work 0.2.0" --notes-file notes.md
+# 4. Update one installed copy of the previous release with Check for
+#    Updates… and Restart before announcing it.
 ```
+
+The notes say what changed and repeat the steps of
+[Install](../README.md#install): the first launch needs them, and someone
+who downloads the DMG reads the release page, not the README.
 
 Xcode is optional for this. When `xcodebuild` is not available,
 `release.sh` builds the app with `scripts/build-app-clt.sh`, which needs
@@ -55,7 +71,10 @@ That build has no dSYM, and it stops if the app gains a resource only
 Xcode can process. The Swift unit tests need Xcode either way, so check
 that CI passed on the commit you release.
 
-`release.sh` refuses to sign unless all of these hold:
+`release.sh` refuses to start unless the working tree is clean, the commit
+is on `origin/main`, the version has no tag yet and has a section in
+`CHANGELOG.md`, and `CURRENT_PROJECT_VERSION` is above the last release's.
+It refuses to sign unless all of these hold:
 
 - the built app has the expected version;
 - the bundled core reports the same version (`build-core.sh` stamps it

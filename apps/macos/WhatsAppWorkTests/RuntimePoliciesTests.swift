@@ -765,6 +765,43 @@ final class RuntimePoliciesTests: XCTestCase {
         sidecar.stopBlocking()
     }
 
+    /// Exit code 3: a full disk or a damaged database.
+    func testSidecarThatCannotOpenItsDatabaseSaysSoInsteadOfRestartingForEver() async {
+        let lifecycle = SidecarLifecycleProbe()
+        let sidecar = makeLifecycleTestSidecar(lifecycle, assertions: SleepAssertionProbe())
+        // The start-up timeout is armed last: only from then on is the end of
+        // the process noticed.
+        func spawned(_ count: Int) async {
+            let process = expectation(description: "process \(count) spawned")
+            let timeout = expectation(description: "timeout \(count) armed")
+            lifecycle.expectProcess(count, process)
+            lifecycle.expectSchedule(after: 90, count: count, timeout)
+            await fulfillment(of: [process, timeout], timeout: 2)
+        }
+        sidecar.start()
+        await spawned(1)
+
+        for (attempt, delay) in [1.0, 2.0, 4.0].enumerated() {
+            let armed = expectation(description: "restart \(attempt + 1) armed")
+            lifecycle.expectSchedule(after: delay, count: 1, armed)
+            lifecycle.process(at: attempt).emitTermination(code: 3)
+            await fulfillment(of: [armed], timeout: 2)
+            XCTAssertTrue(lifecycle.fireIfScheduled(after: delay, occurrence: 0))
+            await spawned(attempt + 2)
+        }
+        lifecycle.process(at: 3).emitTermination(code: 3)
+        lifecycle.syncManagerQueue()
+        await flushSidecarPublishedState()
+        XCTAssertEqual(sidecar.phase, .failed(CoreError.databaseUnusable.localizedDescription))
+        XCTAssertEqual(lifecycle.processCount, 4)
+
+        let restarted = expectation(description: "Restart tries again")
+        lifecycle.expectProcess(5, restarted)
+        sidecar.restartNow()
+        await fulfillment(of: [restarted], timeout: 2)
+        sidecar.stopBlocking()
+    }
+
     func testSidecarCleanExitNobodyAskedForSurfacesFailureWithoutRespawn() async {
         let assertions = SleepAssertionProbe()
         let lifecycle = SidecarLifecycleProbe()
@@ -4726,6 +4763,278 @@ final class RuntimeStateRegressionTests: XCTestCase {
         XCTAssertEqual(cleared, 1)
     }
 
+    // MARK: what must survive, and what must not
+
+    /// The logout was missed (the core restarted): this refresh clears the
+    /// session, and used to cancel itself before it opened the event stream.
+    func testMissedLogoutStillOpensTheEventStream() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client, dockBadgeSink: { _ in })
+        await state.refreshSession(includeChats: false)
+        XCTAssertEqual(state.screen, .main)
+        endpoints.session = SessionInfo(state: "logged_out")
+        await state.startConnectionRefresh(.initial, client: client).value
+        await settle { endpoints.calls.contains("events") }
+        XCTAssertEqual(state.screen, .login)
+        XCTAssertTrue(endpoints.calls.contains("events"), "\(endpoints.calls)")
+    }
+
+    /// The core keeps them until the next account is linked. Loaded here,
+    /// they stayed in that account's list.
+    func testChatsOfAnUnlinkedAccountAreNotLoaded() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.session = SessionInfo(state: "logged_out")
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client, dockBadgeSink: { _ in })
+        await state.startConnectionRefresh(.initial, client: client).value
+        _ = await state.refreshChats()
+        XCTAssertEqual(endpoints.chatFilters, [])
+
+        endpoints.session = SessionInfo(state: "connected")
+        state.handleConnectionState("connected")
+        await endpoints.waitForChatRequests(1)
+        endpoints.completeChat(0, with: [runtimeChat("254700000002@s.whatsapp.net")])
+        await settle { state.chats.count == 1 }
+    }
+
+    /// One click selects the chat, which loads it, and reports it as opened.
+    func testClickOnAChatThatDoesNotLoadSendsNoReceipt() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.blockMessageLoads = true
+        let chat = "254700000001@s.whatsapp.net", other = "254700000002@s.whatsapp.net"
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        state.chats = [runtimeChat(chat, unread: 3), runtimeChat(other, unread: 1)]
+        state.selectedChat = chat
+        let selection = Task { await state.loadSelectedChat(chat) }
+        await settle { endpoints.messageChats.count == 1 }
+        await state.openChatRow(chat, source: .mouse)
+        XCTAssertEqual(endpoints.markReadChats, [], "the page is still on its way")
+        endpoints.failMessage(0)
+        await selection.value
+        XCTAssertEqual(endpoints.markReadChats, [])
+
+        endpoints.blockMessageLoads = false
+        await state.previewChat(other)
+        await state.previewChat(chat)
+        XCTAssertEqual(endpoints.markReadChats, [], "coming back with the arrow keys is no opening")
+        await state.openChatRow(chat, source: .mouse)
+        XCTAssertEqual(endpoints.markReadChats, [chat])
+    }
+
+    func testChatLeftBeforeItLoadedIsNotRead() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.blockMessageLoads = true
+        let chat = "254700000001@s.whatsapp.net", other = "254700000002@s.whatsapp.net"
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        state.chats = [runtimeChat(chat, unread: 3), runtimeChat(other, unread: 1)]
+        let first = Task { await state.open(chat, source: .mouse) }
+        await settle { endpoints.messageChats == [chat] }
+        let second = Task { await state.open(other, source: .mouse) }
+        await settle { endpoints.messageChats == [chat, other] }
+        endpoints.completeMessage(0, with: [runtimeMessage(id: 1, chat: chat, text: "hello")])
+        await first.value
+        XCTAssertEqual(endpoints.markReadChats, [])
+        endpoints.completeMessage(1, with: [runtimeMessage(id: 2, chat: other, text: "hello")])
+        await second.value
+        XCTAssertEqual(endpoints.markReadChats, [other])
+    }
+
+    func testJumpWhileTheReceiptIsOnItsWay() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.blockMessageLoads = true
+        let chat = "254700000001@s.whatsapp.net"
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        state.chats = [runtimeChat(chat, unread: 3)]
+        state.selectedChat = chat
+        var jumped = false
+        endpoints.beforeMarkReadReturns = {
+            endpoints.beforeMarkReadReturns = nil
+            endpoints.blockMessageLoads = false
+            let before = state.anchorRequest
+            await state.previewChat(chat, anchorMessageID: "m1")
+            jumped = state.anchorRequest != before
+        }
+        let selection = Task { await state.loadSelectedChat(chat) }
+        await settle { endpoints.messageChats.count == 1 }
+        await state.openChatRow(chat, source: .mouse)
+        endpoints.completeMessage(0, with: [runtimeMessage(id: 1, chat: chat, text: "hello")])
+        await selection.value
+        XCTAssertEqual(endpoints.markReadChats.first, chat)
+        XCTAssertTrue(jumped)
+    }
+
+    func testSyncThatEndedUnnoticedIsOver() async {
+        let endpoints = RuntimeEndpointProbe()
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        for ended in [nil, SessionInfo.SyncInfo(stage: "done", progress: 100)] {
+            state.syncProgress = 40
+            endpoints.session = SessionInfo(state: "connected", sync: .init(stage: "recent", progress: 50))
+            _ = await state.refreshSession(includeChats: false)
+            XCTAssertNotNil(state.syncProgress)
+            endpoints.session = SessionInfo(state: "connected", sync: ended)
+            _ = await state.refreshSession(includeChats: false)
+            XCTAssertNil(state.syncProgress)
+        }
+    }
+
+    func testFilesAlreadySentAreNotKeptOverAQuit() async {
+        let endpoints = RuntimeEndpointProbe()
+        let gate = AttachmentLoadGate()
+        let first = URL(fileURLWithPath: "/first.png"), second = URL(fileURLWithPath: "/second.png")
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), attachmentLoad: { url, maxBytes in
+            url == first ? Data([1]) : try await gate.load(url: url, maxBytes: maxBytes)
+        }, dockBadgeSink: { _ in })
+        let chat = "254700000001@s.whatsapp.net"
+        let other = "254700000002@s.whatsapp.net"
+        state.stagedFiles = [chat: [first, second], other: [first]]
+        state.draftStore = [chat: "caption", other: "for later"]
+        let send = Task {
+            await state.sendStagedFiles(in: chat, draft: "caption", caption: "caption", visibleDraft: { "caption" })
+        }
+        await gate.waitUntilStarted()
+        let untouched = DraftArchive(drafts: [other: "for later"], files: [other: [first.path]])
+        var expected = untouched
+        expected.files[chat] = [second.path]
+        XCTAssertEqual(state.draftArchive(), expected)
+        state.draftStore[chat] = "typed meanwhile"
+        expected.drafts[chat] = "typed meanwhile"
+        XCTAssertEqual(state.draftArchive(), expected)
+        state.draftStore[chat] = "caption"
+        await gate.succeed(Data([1]))
+        _ = await send.value
+        XCTAssertEqual(state.draftArchive(), untouched)
+    }
+
+    func testLogoutWithoutTheCoreSaysThatNothingHappened() async {
+        let state = AppState(runtimeClient: makeAppRuntimeClient(RuntimeEndpointProbe()), dockBadgeSink: { _ in })
+        await state.refreshSession(includeChats: false)
+        state.chats = [runtimeChat("254700000001@s.whatsapp.net")]
+        state.cancelForUnavailableSidecar()
+        await state.logout(restartSidecar: { XCTFail("nothing to restart for") })
+        XCTAssertEqual(state.screen, .main)
+        XCTAssertEqual(state.chats.count, 1)
+        XCTAssertEqual(state.toast?.hasPrefix("Not logged out"), true)
+    }
+
+    func testFoldWhileTheInboxIsOpenLoadsTheConversation() async {
+        let endpoints = RuntimeEndpointProbe()
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client, dockBadgeSink: { _ in })
+        await openEvents(state, client, endpoints)
+        let phone = "254700000001@s.whatsapp.net", lid = "999000111222333@lid"
+        endpoints.messagePages[lid] = [runtimeMessage(id: 1, chat: lid, text: "hi")]
+        endpoints.messagePages[phone] = [runtimeMessage(id: 1, chat: phone, text: "hi")]
+        state.sidebarTab = .inbox
+        await state.open(lid, source: .inbox)
+        let file = URL(fileURLWithPath: "/a.pdf"), other = URL(fileURLWithPath: "/b.pdf")
+        state.draftStore = [lid: "typed here", phone: "typed there"]
+        state.stagedFiles = [lid: [file, other], phone: [other]]
+
+        endpoints.emitEvent(.chatRemoved(lid, mergedInto: phone))
+        await settle { state.messagesByChat[phone] != nil }
+
+        XCTAssertEqual(state.messagesByChat[phone]?.count, 1)
+        XCTAssertEqual(state.draftStore, [phone: "typed there\ntyped here"])
+        XCTAssertEqual(state.stagedFiles, [phone: [other, file]])
+    }
+
+    /// A mention goes out as a number, so the delivered copy has another text
+    /// than the failed row.
+    func testFailedMentionGivesWayToItsDeliveredCopy() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.blockTextSend = true
+        let client = makeAppRuntimeClient(endpoints)
+        let state = AppState(runtimeClient: client, dockBadgeSink: { _ in })
+        let group = "1234-5678@g.us", member = "254700000009@s.whatsapp.net"
+        await state.previewChat(group)
+        state.chatMembers[group] = [APIClient.GroupMember(
+            jid: member, display_name: "Ann", role: "member", lid: nil)]
+        state.setMentionTarget(member, label: "Ann", for: group)
+        let send = Task { await state.send("hey @Ann", in: group) }
+        await endpoints.waitForTextRequests(1)
+        state.cancelForUnavailableSidecar()
+        XCTAssertEqual(state.messagesByChat[group]?.map(\.receipt_status), ["failed"])
+
+        let restarted = RuntimeEndpointProbe()
+        restarted.messagePages[group] = [runtimeMessage(
+            id: 900, chat: group, text: endpoints.textRequests[0].text, fromMe: true,
+            timestamp: Int64(Date().timeIntervalSince1970))]
+        state.installRuntimeClient(makeAppRuntimeClient(restarted))
+        await state.previewChat(group)
+        XCTAssertEqual(state.messagesByChat[group]?.map(\.id), [900])
+        endpoints.completeText(0, completion: .failure)
+        await send.value
+    }
+
+    func testChatIsReadOnlyOnceItsMessagesAreShown() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.blockMessageLoads = true
+        let chat = "254700000001@s.whatsapp.net"
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        state.chats = [runtimeChat(chat, unread: 3)]
+        let open = Task { await state.open(chat, source: .mouse) }
+        await settle { endpoints.messageChats.count == 1 }
+        endpoints.failMessage(0)
+        await open.value
+        XCTAssertEqual(endpoints.markReadChats, [], "nothing was shown")
+
+        endpoints.blockMessageLoads = false
+        await state.retryTranscript(chat)
+        XCTAssertEqual(endpoints.markReadChats, [chat])
+    }
+
+    func testChatLinkKeepsTheDraft() async throws {
+        let state = AppState(runtimeClient: makeAppRuntimeClient(RuntimeEndpointProbe()), dockBadgeSink: { _ in })
+        let chat = "254700000001@s.whatsapp.net"
+        let link = try XCTUnwrap(URL(string: "https://wa.me/254700000001?text=Hello"))
+        await state.handleWhatsAppLink(link)
+        XCTAssertEqual(state.draftStore[chat], "Hello")
+        await state.handleWhatsAppLink(link)
+        XCTAssertEqual(state.draftStore[chat], "Hello", "a second click adds nothing")
+        state.draftStore[chat] = "half a sentence"
+        await state.handleWhatsAppLink(link)
+        XCTAssertEqual(state.draftStore[chat], "half a sentence\nHello")
+    }
+
+    func testUnsentMessagesCountOnceTheyAreOld() async {
+        let endpoints = RuntimeEndpointProbe()
+        endpoints.blockTextSend = true
+        let state = AppState(runtimeClient: makeAppRuntimeClient(endpoints), dockBadgeSink: { _ in })
+        let chat = "254700000001@s.whatsapp.net"
+        await state.previewChat(chat)
+        let send = Task { await state.send("hello", in: chat) }
+        await endpoints.waitForTextRequests(1)
+        XCTAssertEqual(state.unsentMessageCount(), 0, "on its way: the core finishes it")
+        XCTAssertEqual(state.unsentMessageCount(now: Date().addingTimeInterval(60)), 1)
+        endpoints.completeText(0, completion: .failure)
+        await send.value
+        XCTAssertEqual(state.unsentMessageCount(), 1)
+    }
+
+    func testLogoutLeavesNothingOfTheAccountBehind() async throws {
+        let state = AppState(runtimeClient: makeAppRuntimeClient(RuntimeEndpointProbe()), dockBadgeSink: { _ in })
+        let pasted = FileManager.default.temporaryDirectory.appendingPathComponent("wf-paste-\(UUID()).png")
+        let picked = FileManager.default.temporaryDirectory.appendingPathComponent("picked-\(UUID()).png")
+        for url in [pasted, picked] { try Data([1]).write(to: url) }
+        defer { try? FileManager.default.removeItem(at: picked) }
+        let chat = "254700000001@s.whatsapp.net"
+        state.stagedFiles = [chat: [pasted, picked]]
+        state.draftStore = [chat: "secret"]
+        state.searchOpen = true
+        state.chatFilter = "unread"
+        state.toast = "Marked Sample Contact done"
+
+        await state.logout(restartSidecar: {})
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pasted.path), "made by the app from the clipboard")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: picked.path), "the user's own file")
+        XCTAssertTrue(state.draftArchive().isEmpty)
+        XCTAssertFalse(state.searchOpen)
+        XCTAssertEqual(state.chatFilter, "all")
+        XCTAssertNil(state.toast)
+    }
+
     // MARK: sidecar
 
     func testCoreThatDiesAfterReadyBacksOffUntilSomeoneRestartsIt() async {
@@ -5091,6 +5400,7 @@ private final class RuntimeEndpointProbe {
     var blockTextSend = false
     var blockMessageLoads = false
     var failMarkRead = false
+    var beforeMarkReadReturns: (@MainActor () async -> Void)?
 
     private(set) var calls: [String] = []
     private(set) var chatFilters: [String] = []
@@ -5166,6 +5476,7 @@ private final class RuntimeEndpointProbe {
         calls.append("markRead:\(chat)")
         markReadChats.append(chat)
         markReadReceipts.append(sendReceipt)
+        await beforeMarkReadReturns?()
         if failMarkRead { throw RuntimeEndpointFailure.failed }
     }
 

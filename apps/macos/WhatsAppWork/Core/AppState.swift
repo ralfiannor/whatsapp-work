@@ -324,6 +324,7 @@ final class AppState: ObservableObject {
     func boot() {
         guard !booted else { return }
         booted = true
+        if let kept = DraftArchive.take(from: DraftArchive.defaultURL) { restoreDrafts(kept) }
         sidecar.start()
         // Watch sidecar phase; (re)connect clients when running.
         sidecar.$phase
@@ -337,6 +338,7 @@ final class AppState: ObservableObject {
             }
             .store(in: &cancellables) // a sink must be retained to stay alive
         observeWake()
+        observeCalendar()
         updater.onMessage = { [weak self] in self?.toast = $0 }
         updater.startAutomaticChecks()
     }
@@ -472,6 +474,7 @@ final class AppState: ObservableObject {
                 await self.connectWS(capturedClient)
                 return self.isCurrentRefreshClient(capturedClient) ? .success : .cancelled
             case .chats:
+                guard !self.sessionMissing else { return .success }
                 let source: ChatRefreshSource = reason == .initial ? .initial : .reconnect
                 let result = await self.refreshChats(
                     capturedClient,
@@ -665,18 +668,20 @@ final class AppState: ObservableObject {
                     && !logicalAliases.contains($0.value.removedTemp.chat_jid)
             }
             transcriptRetention.remove(jid)
-            if let mergedInto, let typed = draftStore.removeValue(forKey: jid), !typed.isEmpty,
-               (draftStore[mergedInto] ?? "").isEmpty {
-                draftStore[mergedInto] = typed
+            if let mergedInto, let typed = draftStore.removeValue(forKey: jid), !typed.isEmpty {
+                addToDraft(typed, in: mergedInto)
             }
             foldedInto[jid] = mergedInto
-            if let mergedInto, let files = stagedFiles.removeValue(forKey: jid), !files.isEmpty,
-               (stagedFiles[mergedInto] ?? []).isEmpty {
-                stagedFiles[mergedInto] = files
+            if let mergedInto, let files = stagedFiles.removeValue(forKey: jid), !files.isEmpty {
+                let waiting = stagedFiles[mergedInto] ?? []
+                stagedFiles[mergedInto] = waiting + files.filter { !waiting.contains($0) }
             }
             if selectedChat == jid {
                 // A fold keeps the conversation open under its phone JID.
                 selectedChat = mergedInto
+                // The chat list loads a new selection, but it is not there
+                // while the inbox is.
+                if let mergedInto { Task { await loadSelectedChat(mergedInto) } }
             }
             enforceTranscriptRetention()
         case .contactsUpdated:
@@ -710,8 +715,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// The core has no account: what it still stores is not to be shown.
+    private var sessionMissing = false
+
     func handleConnectionState(_ state: String) {
         connectionState = state
+        let linkedAgain = sessionMissing && state == "connected"
+        sessionMissing = state == "logged_out" || (sessionMissing && !linkedAgain)
         adoptSessionState(state)
         if state == "logged_out" {
             sidecar.handleSleepSignal(.logout)
@@ -722,10 +732,10 @@ final class AppState: ObservableObject {
             clearSessionData()
         } else if state == "connected", let client = runtimeClient {
             scheduleContactNameRefreshes(for: client)
-            if ownJIDValue == nil {
+            if ownJIDValue == nil || linkedAgain {
                 // Linked after this socket opened: only /session names the
                 // account (own-mention highlighting, sender of own rows).
-                Task { await refreshSession(client, includeChats: false) }
+                Task { await refreshSession(client, includeChats: linkedAgain) }
             }
         }
     }
@@ -999,7 +1009,7 @@ final class AppState: ObservableObject {
         protectedOptimisticChatsByTemp = keptTemps
         optimisticRowsByChat = keptTemps.values.reduce(into: [:]) { $0[$1, default: 0] += 1 }
         activeTextOperationChatsByTemp = [:]
-        wireTextByTemp = [:]
+        wireTextByTemp = wireTextByTemp.filter { keptTemps[$0.key] != nil }
         mentionTargetsByFailedTemp = mentionTargetsByFailedTemp.filter { keptTemps[$0.key] != nil }
         provisionalEchoesByTemp = [:]
         if disposition != .untouched && (changedRows || hadOwnership) {
@@ -1085,13 +1095,15 @@ final class AppState: ObservableObject {
             // phone, is another message.
             let candidate = rows.indices.filter { index in
                 let row = rows[index]
-                return row.id < 0 && row.receipt_status == "failed" && row.text == sent.text
+                return row.id < 0 && row.receipt_status == "failed"
+                    && (row.text == sent.text || wireTextByTemp[row.id] == sent.text)
                     && activeTextOperationChatsByTemp[row.id] == nil
                     && (-120...240).contains(sent.timestamp - row.timestamp)
             }.max { rows[$0].id < rows[$1].id }
             guard let candidate else { continue }
             let temp = rows.remove(at: candidate)
             mentionTargetsByFailedTemp.removeValue(forKey: temp.id)
+            wireTextByTemp.removeValue(forKey: temp.id)
             _ = finishOptimisticProtection(forTempID: temp.id)
         }
         return rows
@@ -1424,6 +1436,9 @@ final class AppState: ObservableObject {
         provisionalEchoesByTemp = [:]
         selectedChat = nil
         notesOpen = false
+        searchOpen = false // results of the account that is gone
+        chatFilter = "all"
+        toast = nil
         lastOpenedChat = nil
         mediaPreviews.reset()
         chatMembers = [:]
@@ -1436,6 +1451,7 @@ final class AppState: ObservableObject {
         contactNamesVersion += 1
         previewImage = nil
         failedPages = []
+        readsAwaitingPage = [:]
         failedMembers = []
         toastAction = nil // an Undo of the account that is gone
         pendingAttachments = []
@@ -1457,10 +1473,8 @@ final class AppState: ObservableObject {
         unreadBoundaries = [:]
         readCommitAction = ReadCommitAction()
         previewLoadCoordinator = PreviewLoadCoordinator()
-        draftStore = [:]
-        stagedFiles = [:]
+        dropDrafts()
         foldedInto = [:]
-        mentionTargetStore = [:]
         mentionGenerations = ChatMentionGenerationStore()
         replyStore.clear()
         pendingRowUpdates = [:]
@@ -1481,7 +1495,12 @@ final class AppState: ObservableObject {
         guard let s = try? await client.sessionInfo(), isCurrentRefreshClient(client) else { return false }
 
         connectionState = s.state
+        let wasMissing = sessionMissing
+        sessionMissing = s.state == "logged_out" || s.state == "linking"
+        let includeChats = includeChats || (wasMissing && !sessionMissing) // held back until now
         if connectionNotice != s.notice { connectionNotice = s.notice }
+        // Its "done" was missed, or the core restarted in the middle of it.
+        if syncProgress != nil, s.sync == nil || s.sync?.stage == "done" { syncProgress = nil }
         if s.state == "logged_out" {
             sidecar.handleSleepSignal(.logout)
         } else if s.qr != nil {
@@ -1493,8 +1512,12 @@ final class AppState: ObservableObject {
             // The logout event was missed (socket down, core restarted): the
             // old account's chats must not stay on screen.
             handleConnectionState(s.state)
+            // That cancelled the refresh this runs in, and with it the event
+            // stream: without one, linking again goes unnoticed.
+            if lastWSActivityAt == nil { _ = startConnectionRefresh(.reconnect, client: client) }
             return false
         }
+        if s.state == "logged_out" { dropDrafts() } // kept by the last run, for an account that is gone
         if let acc = s.account, !acc.isEmpty { ownJIDValue = acc }
         adoptSessionState(s.state)
         if s.state == "connected" { scheduleContactNameRefreshes(for: client) }
@@ -1528,7 +1551,10 @@ final class AppState: ObservableObject {
                               filter: String,
                               source: ChatRefreshSource,
                               authoritativeEpoch: ConnectionRefreshEpoch? = nil) async -> ChatRefreshResult {
-        await connectionRefresh.runChat(
+        // The core keeps the chats of an account that was unlinked from the
+        // phone. They must not reach the next one's list.
+        guard !sessionMissing else { return .cancelled }
+        return await connectionRefresh.runChat(
             client: client,
             filter: filter,
             source: source,
@@ -1670,7 +1696,7 @@ final class AppState: ObservableObject {
         eventBatcher?.flush()
         let requestedAt = chatEventClock
         if let response = try? await api.chats(limit: 199, cursor: cursor, filter: "all") {
-            guard isCurrentRefreshClient(captured) else { return }
+            guard isCurrentRefreshClient(captured), !sessionMissing else { return }
             applyChatsResponse(response, requestFilter: "all", requestedAt: requestedAt, page: true)
         }
     }
@@ -1731,7 +1757,7 @@ final class AppState: ObservableObject {
 
     // MARK: bare mention-token resolution (previews / quotes / notifications)
 
-    /// Group mention texts arrive with raw numeric tokens ("@66061428912159")
+    /// Group mention texts arrive with raw numeric tokens ("@254700000001")
     /// while the transcript resolves them through the message's
     /// mentioned_jids. Chat-list previews, quoted lines and notifications
     /// carry ONLY the raw text — this resolver maps the number back to the
@@ -1905,6 +1931,8 @@ final class AppState: ObservableObject {
             }
             mentionTargets = mentionTargetStore[chat] ?? [:]
             lastOpenedChat = chat
+            // Left before it was shown: coming back may be mere browsing.
+            readsAwaitingPage = readsAwaitingPage.filter { $0.key == chat }
         }
     }
 
@@ -1958,6 +1986,13 @@ final class AppState: ObservableObject {
         if (messagesByChat[chat] ?? []).isEmpty {
             await loadSelectedChat(chat)
         }
+        await commitReadIfOpen(chat, source: source)
+    }
+
+    /// After a load: the chat may have been left before its messages came,
+    /// and then nothing of it was seen.
+    func commitReadIfOpen(_ chat: String, source: ChatOpenSource) async {
+        guard selectedChat == chat || selectedChat == foldedInto[chat] else { return }
         await commitRead(chat, source: source)
     }
 
@@ -1977,6 +2012,8 @@ final class AppState: ObservableObject {
             return
         }
         let page = performanceSignposts.beginMessagePage()
+        if messagesByChat[request.chatJID] == nil { loadingFirstPages.insert(request.chatJID) }
+        defer { loadingFirstPages.remove(request.chatJID) }
         do {
             let res = try await client.messages(chat: request.chatJID)
             guard isCurrentRefreshClient(client),
@@ -2024,6 +2061,14 @@ final class AppState: ObservableObject {
         if request.chatJID.hasSuffix("@g.us") {
             Task { await loadMembers(for: request.chatJID) }
         }
+        if !failedPages.contains(request.chatJID),
+           let source = readsAwaitingPage.removeValue(forKey: request.chatJID) {
+            loadingFirstPages.remove(request.chatJID)
+            // The load is over. Kept claimed while the receipt is on its way,
+            // it would swallow a jump to a message in this chat.
+            previewLoadCoordinator.finish(request)
+            await commitRead(request.chatJID, source: source)
+        }
     }
 
     /// Re-resolves the chat's "N unread" divider. A boundary that was already
@@ -2040,9 +2085,17 @@ final class AppState: ObservableObject {
         )
     }
 
+    /// Chats somebody opened whose messages are not on screen yet.
+    private var readsAwaitingPage: [String: ChatOpenSource] = [:]
+    private var loadingFirstPages: Set<String> = []
+
     func commitRead(_ chat: String, source: ChatOpenSource) async {
-        guard source.acknowledgesRead, let client = runtimeClient,
-              isCurrentRefreshClient(client) else { return }
+        guard source.acknowledgesRead else { return }
+        guard !failedPages.contains(chat), !loadingFirstPages.contains(chat) else {
+            readsAwaitingPage[chat] = source // nothing was shown, so nothing was read
+            return
+        }
+        guard let client = runtimeClient, isCurrentRefreshClient(client) else { return }
         let fallbackUnread = chatRecord(chat)?.unread_count ?? 0
         let unread = readCommitAction.value(for: chat) ?? fallbackUnread
         refreshUnreadBoundary(for: chat, liveUnreadCount: unread)
@@ -2080,7 +2133,7 @@ final class AppState: ObservableObject {
     func open(_ chat: String, anchorMessageID: String? = nil,
               source: ChatOpenSource) async {
         await previewChat(chat, anchorMessageID: anchorMessageID)
-        await commitRead(chat, source: source)
+        await commitReadIfOpen(chat, source: source)
     }
 
     /// From a click (`toWrite`) the keyboard goes to the composer: left in
@@ -2333,6 +2386,18 @@ final class AppState: ObservableObject {
         return mime
     }
 
+    private static let pastedImagePrefix = "wf-paste-"
+
+    /// Deletes the files this app made from pasted pictures. Files the user
+    /// picked are left alone.
+    static func discardPastedImages(_ urls: [URL]) {
+        let folder = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        for url in urls where url.lastPathComponent.hasPrefix(pastedImagePrefix)
+            && url.deletingLastPathComponent().standardizedFileURL.path == folder {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     /// Resolves clipboard attachments to file URLs: copied FILES (Finder)
     /// are used as-is whatever their type; raw image bytes (PNG, or TIFF
     /// converted to PNG — the screenshot format) are written to a temp
@@ -2357,7 +2422,7 @@ final class AppState: ObservableObject {
         }
         let url = FileManager.default.temporaryDirectory
             // Unique per paste: several screenshots can be staged at once.
-            .appendingPathComponent("wf-paste-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8)).png")
+            .appendingPathComponent("\(pastedImagePrefix)\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8)).png")
         do {
             try data.write(to: url)
             return [url]
@@ -2481,6 +2546,8 @@ final class AppState: ObservableObject {
                 mentionTargetsByFailedTemp[temp.id] = activeTargets.filter { mentioned.contains($0.key) }
             }
             if keptAsFailed { return }
+            // Its delivered copy, should it turn up, has this text.
+            if wireText != trimmed { wireTextByTemp[temp.id] = wireText }
             markPendingFailed(temp, in: chat)
             toast = "Send failed: \(error.localizedDescription)"
         }
@@ -2633,17 +2700,29 @@ final class AppState: ObservableObject {
         enforceTranscriptRetention()
     }
 
+    /// The running batch and its files that are out. They wait in
+    /// `stagedFiles` for its end, and a quit before that must not keep them.
+    private var batch: (chat: String, draft: String, sent: [URL])?
+
+    /// Where a chat's files and draft are: folded meanwhile, in the other chat.
+    private func composerHome(_ chat: String) -> String {
+        stagedFiles[chat] == nil ? foldedInto[chat] ?? chat : chat
+    }
+
     /// Sends the files waiting in `chat`, the caption with the first one.
     /// Meanwhile another chat, or no window at all, may be on screen, so all
     /// that must be right afterwards is settled here, not in the composer.
     func sendStagedFiles(in chat: String, draft: String, caption: String,
                          visibleDraft: @MainActor () -> String) async -> ComposerMediaSendCompletion {
-        // Folded meanwhile, its files and draft are in the other chat.
-        func home() -> String { stagedFiles[chat] == nil ? foldedInto[chat] ?? chat : chat }
+        func home() -> String { composerHome(chat) }
+        if batch == nil { batch = (chat, draft, []) } // else this one is refused
         let outcome = await mediaSubmit.submit(
             chatJID: chat, draft: draft, attachmentURLs: stagedFiles[chat] ?? [], caption: caption,
             send: { request in
-                await self.sendAttachment(url: request.attachmentURL, caption: request.caption, in: request.chatJID)
+                let sent = await self.sendAttachment(
+                    url: request.attachmentURL, caption: request.caption, in: request.chatJID)
+                if sent { self.batch?.sent.append(request.attachmentURL) }
+                return sent
             },
             completionState: {
                 ComposerMediaCompositionSnapshot(
@@ -2654,9 +2733,11 @@ final class AppState: ObservableObject {
                 )
             }
         )
+        if outcome.accepted || !mediaSubmit.isSubmitting { batch = nil } // settled below
         let owner = home()
         if !outcome.sentURLs.isEmpty {
             stagedFiles[owner]?.removeAll { outcome.sentURLs.contains($0) }
+            Self.discardPastedImages(Array(outcome.sentURLs))
         }
         if outcome.completion.clearsOwnerDraft {
             draftStore[owner] = ""
@@ -2929,7 +3010,7 @@ final class AppState: ObservableObject {
             filename: media.filename, kind: media.kind, mime: media.mime, rowID: message.id
         ) else { return }
         do {
-            try data.write(to: dest)
+            try Self.writeReceivedFile(data, to: dest)
             toast = "Saved \(dest.lastPathComponent)"
             NSWorkspace.shared.selectFile(dest.path, inFileViewerRootedAtPath: dest.deletingLastPathComponent().path)
         } catch {
@@ -2937,12 +3018,26 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Somebody else made this file. Marked like a download, macOS asks
+    /// before it opens an app or a script in it; an app outside the sandbox
+    /// has to set that mark itself.
+    nonisolated static func writeReceivedFile(_ data: Data, to dest: URL) throws {
+        try data.write(to: dest)
+        var file = dest
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeInstantMessageAttachment as String,
+            kLSQuarantineAgentNameKey as String: "WhatsApp Work",
+        ]
+        try? file.setResourceValues(values) // not every disk can hold the mark
+    }
+
     /// Pure filename policy (unit-tested): the stored filename wins; the
     /// fallback is "<Kind>-<rowid>" with an extension derived from the
     /// stored MIME via UTType — never from the HTTP Content-Type, whose
     /// pathExtension is always "".
     nonisolated static func suggestedSaveName(filename: String?, kind: String, mime: String, rowID: Int64) -> String {
-        let provided = filename.flatMap { $0.isEmpty ? nil : $0 }?
+        let provided = filename.map(MediaText.plainName).flatMap { $0.isEmpty ? nil : $0 }?
             .replacingOccurrences(of: "/", with: "_")
         let fallback = "\(kind.capitalized)-\(rowID)"
         let nameExt = provided.map { ($0 as NSString).pathExtension } ?? ""
@@ -3351,10 +3446,74 @@ final class AppState: ObservableObject {
         searchOpen = false
         await open(jid, source: .deepLink)
         if let text = parsed.text {
-            draftStore[jid] = text
-            draftPrefillRequest += 1
+            addToDraft(text, in: jid)
             composerFocusRequest += 1
         }
+    }
+
+    /// Puts text into a chat's composer, below what is already there.
+    private func addToDraft(_ text: String, in chat: String) {
+        let typed = draftStore[chat] ?? ""
+        guard typed != text else { return }
+        let empty = typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        draftStore[chat] = empty ? text : typed + "\n" + text
+        draftPrefillRequest += 1
+    }
+
+    // MARK: quitting
+
+    /// Messages a quit would lose: their text is nowhere else. One that was
+    /// only just sent does not count, the core finishes it before it ends.
+    func unsentMessageCount(now: Date = Date()) -> Int {
+        messagesByChat.values.joined().filter {
+            $0.id < 0 && ($0.receipt_status == "failed"
+                || Int64(now.timeIntervalSince1970) - $0.timestamp > 3)
+        }.count
+    }
+
+    /// Writes unsent drafts for the next start. Only an app that runs on the
+    /// user's data does, not one that hosts the tests.
+    func keepDrafts() {
+        guard booted else { return }
+        try? draftArchive().save(to: DraftArchive.defaultURL)
+    }
+
+    func draftArchive() -> DraftArchive {
+        var archive = DraftArchive()
+        archive.drafts = draftStore.filter { !$0.value.isEmpty }
+        for chat in archive.drafts.keys {
+            let targets = composerMentionTargets(for: chat)
+            if !targets.isEmpty { archive.mentions[chat] = targets }
+        }
+        var files = stagedFiles
+        if let batch, !batch.sent.isEmpty {
+            let chat = composerHome(batch.chat)
+            files[chat]?.removeAll { batch.sent.contains($0) }
+            if archive.drafts[chat] == batch.draft { // went with the first file
+                archive.drafts[chat] = nil
+                archive.mentions[chat] = nil
+            }
+        }
+        archive.files = files.filter { !$0.value.isEmpty }.mapValues { $0.map(\.path) }
+        return archive
+    }
+
+    func restoreDrafts(_ archive: DraftArchive) {
+        draftStore = archive.drafts
+        mentionTargetStore = archive.mentions
+        stagedFiles = archive.files
+            .mapValues { $0.filter(FileManager.default.fileExists(atPath:)).map { URL(fileURLWithPath: $0) } }
+            .filter { !$0.value.isEmpty }
+    }
+
+    private func dropDrafts() {
+        if !draftStore.isEmpty { draftStore = [:] }
+        if !mentionTargetStore.isEmpty { mentionTargetStore = [:] }
+        if !stagedFiles.isEmpty {
+            Self.discardPastedImages(stagedFiles.values.flatMap { $0 })
+            stagedFiles = [:]
+        }
+        if booted { DraftArchive.delete(DraftArchive.defaultURL) }
     }
 
     /// Copies `https://wa.me/<digits>` for a direct chat to the pasteboard.
@@ -3408,15 +3567,15 @@ final class AppState: ObservableObject {
     /// the real sidecar restart; runtime tests supply a no-op after exercising
     /// the same endpoint, disconnect, cancellation, and state-clear path.
     func logout(restartSidecar: @MainActor () -> Void) async {
-        sidecar.handleSleepSignal(.logout)
-        cancelRuntimeForLogout()
-        // No client means the sidecar is down/restarting — leaving without
-        // touching the screen would look like a logout while the core is
-        // still paired with data intact.
+        // Without the core nothing is unlinked and nothing deleted. The login
+        // screen would claim both, until the chats came back.
         guard let client = runtimeClient else {
-            screen = .login
+            toast = "Not logged out: the WhatsApp core isn't running. Try again when it is back."
             return
         }
+        sidecar.handleSleepSignal(.logout)
+        cancelRuntimeForLogout()
+        var problem: String?
         do {
             try await client.logout()
         } catch {
@@ -3424,7 +3583,7 @@ final class AppState: ObservableObject {
             // Local state is still cleared below: the core either gets
             // wiped by the fresh sidecar start or the device stays linked
             // server-side, which the toast warns about.
-            toast = "Log out failed on the core — the device may still be linked. Retry if in doubt."
+            problem = "Log out failed on the core — the device may still be linked. Retry if in doubt."
         }
         wsReconnectTask?.cancel()
         wsReconnectTask = nil
@@ -3437,6 +3596,7 @@ final class AppState: ObservableObject {
         clearSessionData()
         restartSidecar() // fresh core with wiped data
         screen = .login
+        if let problem { toast = problem }
     }
 
     func cancelRuntimeForLogout() {
@@ -3497,6 +3657,25 @@ final class AppState: ObservableObject {
     private func stopPolling() {
         pollTimer?.invalidate()
         pollTimer = nil
+    }
+
+    private func observeCalendar() {
+        NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                NSTimeZone.resetSystemTimeZone()
+                DisplayDate.adoptTimeZone()
+                self?.objectWillChange.send()
+                self?.contactNamesVersion += 1 // the rows on screen show times
+            }
+        }
+        // "Today" and "Yesterday" move on without an event from the core.
+        NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.objectWillChange.send() }
+        }
     }
 
     private func observeWake() {
