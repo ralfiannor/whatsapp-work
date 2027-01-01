@@ -28,22 +28,24 @@ offline-first. No Electron, no WebView, no Chromium.
 - **Full local history** — initial sync lands in SQLite (hundreds of
   thousands of messages); everything works offline-first
 - **Instant search (⌘K)** — SQLite FTS5 over all messages + chats + contacts
-- **@mentions, done right** — type `@` for live member autocomplete, tap a
-  nick to mention, incoming mentions resolve to real names and highlight
-- **mIRC-style groups** — weechat-like transcript with a sortable member
-  panel (hideable), per-nick stable colors, click any nick for a full
-  profile (photo, phone + LID, role)
+- **@mentions, done right** — type `@` for live member autocomplete, click a
+  member to mention them, incoming mentions resolve to real names and
+  highlight
+- **mIRC-style groups** — weechat-like transcript with a member panel
+  (hideable), per-nick stable colors, click any nick for a full profile
+  (photo, phone + LID, role)
 - **Optimistic sending** — bubbles appear instantly (`…` → `✓` → `✓✓`),
   failed sends retry in place
 - **Work inbox (⌘4)** — mentions, direct messages and work-group traffic
   grouped as a local work queue: items leave only when you mark them done or
-  snooze them (reading a chat keeps them); Focus Mode silences everything
-  except work-marked chats
+  snooze them (reading a chat keeps them), and both can be undone; Focus Mode
+  silences everything except work-marked chats
 - **Local notes (⌘5)** — Markdown notes pinned at the top of the chat list:
   as many as you like, edit or preview, clickable checklists. Stored only on
   this Mac by the app itself; the core never sees them, nothing is sent
-- **Media on demand** — nothing downloads eagerly; images and stickers
-  render as downsampled previews from a bounded LRU cache (500 MB disk)
+- **Media on demand** — nothing downloads without a click; images and
+  stickers already on this Mac render as downsampled previews from a bounded
+  LRU cache (500 MB disk)
 - **Light** — idle ≈ 0% CPU, sidecar ~38 MB RSS on a 500k-message account
   ([measured](docs/performance-audit-2026-08.md))
 
@@ -81,15 +83,22 @@ go run ./cmd/whatsapp-core --data-dir ./data
 
 | Key | Action |
 |---|---|
-| `⌘K` | Search (messages, chats, contacts) |
-| `⌘V` | Paste image from clipboard into the composer (attach + caption) |
+| `⌘K` / `⌘F` | Search messages, chats and contacts; type a phone number to message it |
+| `⌘N` | New chat |
 | `⌘J` | Jump to next unread chat |
+| `⌥⌘↓` / `⌥⌘↑` | Next / previous chat (`J` / `K` in the chat list) |
 | `⌘1`/`⌘2`/`⌘3` | Filter: all / unread / mentions |
-| `⌘4` | Work inbox |
+| `⌘4` | Work inbox: `↩` open, `D` done, `S` snooze 1 hour |
 | `⌘5` / `⌥⌘N` | Notes / new note |
 | `⇧⌘P` | Notes: toggle Markdown edit / preview |
-| `⌘⇧F` | Focus Mode toggle |
-| `↩` / `⇥` | Accept first mention suggestion / send |
+| `⇧⌘F` | Focus Mode toggle |
+| `⇧⌘M` | Show / hide group members |
+| `⌘+` / `⌘−` / `⌘0` | Text size |
+| `R` `E` `D` `S` | On a selected message: reply, react, done, snooze |
+| `↩` / `⇧↩` | Send / new line |
+| `↑` `↓`, then `↩` or `⇥` | Choose and insert a mention suggestion |
+| `⌘V` | Paste a picture or files into the composer |
+| `⌘/` | All shortcuts |
 
 ## Architecture
 
