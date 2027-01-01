@@ -114,10 +114,14 @@ final class UISnapshotTests: XCTestCase {
         state.messagesByChat[Fixture.group]?.removeFirst()
         try await Task.sleep(for: .seconds(0.8))
         XCTAssertGreaterThan(belowViewport(), 500, "jumped to an older message")
+        let probe = try XCTUnwrap(Self.views(TopPagingMonitor.ProbeView.self, in: window).first)
+        XCTAssertFalse(probe.atBottom, "the monitor saw the reader leave the end")
         let place = clip.bounds.minY
+        let moves = ScrollTrace(clip)
         state.messagesByChat[Fixture.group]?.append(Fixture.laterMessage)
         try await Task.sleep(for: .seconds(0.6))
-        XCTAssertEqual(clip.bounds.minY, place, accuracy: 2, "reading history, a new message moves nothing")
+        XCTAssertEqual(clip.bounds.minY, place, accuracy: 2,
+                       "reading history, a new message moves nothing. Moved by:\n" + moves.report)
     }
 
     /// Real clicks on an inbox row: its text opens the chat, its buttons do
@@ -159,13 +163,18 @@ final class UISnapshotTests: XCTestCase {
 
     /// The transcript's clip view: the largest scroll view in the window.
     private static func transcriptClip(in window: NSWindow) -> NSClipView? {
-        var found: [NSScrollView] = []
+        views(NSScrollView.self, in: window)
+            .max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }?.contentView
+    }
+
+    private static func views<V: NSView>(_ type: V.Type, in window: NSWindow) -> [V] {
+        var found: [V] = []
         var stack = [window.contentView].compactMap { $0 }
         while let view = stack.popLast() {
-            if let scroll = view as? NSScrollView { found.append(scroll) }
+            if let match = view as? V { found.append(match) }
             stack.append(contentsOf: view.subviews)
         }
-        return found.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }?.contentView
+        return found
     }
 
     // MARK: scenes
@@ -391,6 +400,38 @@ final class UISnapshotTests: XCTestCase {
             await state.open(chat, source: .mouse)
         }
         return state
+    }
+}
+
+/// Who scrolled, and from where: a transcript that moves by itself can be
+/// our own code, SwiftUI's List or AppKit's table, and only the call stack
+/// tells them apart.
+@MainActor
+private final class ScrollTrace: NSObject {
+    private weak var clip: NSClipView?
+    private var last: CGFloat
+    private var moves: [String] = []
+
+    init(_ clip: NSClipView) {
+        self.clip = clip
+        last = clip.bounds.minY
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(moved),
+                                               name: NSView.boundsDidChangeNotification, object: clip)
+    }
+
+    var report: String { moves.isEmpty ? "nothing seen" : moves.joined(separator: "\n") }
+
+    @objc private func moved() {
+        guard let clip, abs(clip.bounds.minY - last) > 1 else { return }
+        let height = clip.documentView?.frame.height ?? 0
+        // "3   AppKit   0x0000000184f5c0f8 -[NSClipView scrollToPoint:] + 236"
+        let callers = Thread.callStackSymbols.dropFirst(2).prefix(45).map { line in
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            return "    \(parts.dropFirst().first ?? "?") \(parts.dropFirst(3).joined(separator: " ").prefix(150))"
+        }
+        moves.append("\(Int(last)) to \(Int(clip.bounds.minY)) of \(Int(height))\n" + callers.joined(separator: "\n"))
+        last = clip.bounds.minY
     }
 }
 

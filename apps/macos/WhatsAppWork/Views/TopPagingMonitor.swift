@@ -76,7 +76,7 @@ struct TopPagingMonitor: NSViewRepresentable {
     final class ProbeView: NSView {
         var onReachTop: @MainActor () async -> Bool = { false }
         var onBottomChange: @MainActor (Bool) -> Void = { _ in }
-        private var atBottom = true
+        private(set) var atBottom = true
         /// About two lines: close enough to keep following new messages.
         private static let bottomTolerance: CGFloat = 40
         var chatJID = ""
