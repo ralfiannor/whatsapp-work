@@ -899,3 +899,21 @@ for the latency a user sees on a 2018-class Mac, which was not measured.
   text layout on the same machine. Compare two runs by their ratio to it.
 - Photos in a transcript load their local preview when the row appears. That
   reads the file on disk and never downloads (`MediaLoadTests`).
+
+## Search while typing — 2027-01-01
+
+Machine: Linux, 4 cores, Go 1.26.12. 150,000 synthetic messages, median of 7
+runs of `SearchMessages` with a last word of three letters, which matches as
+a prefix. Ranking visits every match, so the cost follows their number, not
+the 25 results:
+
+| Messages that match | Time |
+|---|---:|
+| 1% (`dep`) | 7 ms |
+| 10% (`wee`) | 59 ms |
+| all of them (`mes`) | 605 ms |
+
+The budget is 100 ms, so a beginning shared by more than about a sixth of all
+messages exceeds it. Typing on now cancels the running query: the same
+605 ms search returned 21 ms after it started when cancelled at 20 ms, so it
+no longer delays the next one. Not measured on a real account.
