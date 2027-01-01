@@ -48,6 +48,13 @@ gh release create v0.2.0 dist/WhatsAppWork-0.2.0-universal.dmg \
   dist/WhatsAppWork-0.2.0-universal.dmg.sig --title "WhatsApp Work 0.2.0" --generate-notes
 ```
 
+Xcode is optional for this. When `xcodebuild` is not available,
+`release.sh` builds the app with `scripts/build-app-clt.sh`, which needs
+only the Command Line Tools (16.2, macOS 15.2 SDK, to match Xcode 16.2).
+That build has no dSYM, and it stops if the app gains a resource only
+Xcode can process. The Swift unit tests need Xcode either way, so check
+that CI passed on the commit you release.
+
 `release.sh` refuses to sign unless all of these hold:
 
 - the built app has the expected version;
