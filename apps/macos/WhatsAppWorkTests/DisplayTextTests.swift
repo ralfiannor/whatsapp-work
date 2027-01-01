@@ -84,6 +84,24 @@ final class DisplayTextTests: XCTestCase {
         XCTAssertNil(MentionQuery.prefix(in: "@Ann done"))
     }
 
+    func testCompletingAMentionKeepsWhatStandsBeforeIt() {
+        XCTAssertEqual(MentionQuery.completed("@an", with: "Ann Lee"), "@Ann Lee ")
+        XCTAssertEqual(MentionQuery.completed("Thanks @", with: "Ann Lee"), "Thanks @Ann Lee ")
+        XCTAssertEqual(MentionQuery.completed("First line\n@an", with: "Ann Lee"), "First line\n@Ann Lee ",
+                       "a mention on a new line must not join the lines")
+        XCTAssertNil(MentionQuery.completed("no mention", with: "Ann Lee"))
+    }
+
+    func testMentionSuggestionsPutNamesStartingWithTheTextFirst() {
+        let names = ["Hanna Berg", "Dana Cole", "Ivana Diaz", "Joanna Ek", "Susan Fox", "Milan Gray",
+                     "Ann Lee", "Mary-Ann Hill", "José Ana"]
+        XCTAssertEqual(MentionQuery.matches("an", in: names).map { names[$0] },
+                       ["Ann Lee", "Mary-Ann Hill", "José Ana", "Hanna Berg", "Dana Cole", "Ivana Diaz"])
+        XCTAssertEqual(MentionQuery.matches("jose", in: names).map { names[$0] }, ["José Ana"])
+        XCTAssertEqual(MentionQuery.matches("", in: names), Array(0..<6))
+        XCTAssertEqual(MentionQuery.matches("xyz", in: names), [])
+    }
+
     func testSnippetBoldsMatchesAndNothingElse() {
         let text = SearchSnippet.attributed("call ⟪Ann⟫ *now* or see [here](https://example.com) ⟪Ann⟫")
         XCTAssertEqual(String(text.characters), "call Ann *now* or see [here](https://example.com) Ann")

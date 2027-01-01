@@ -705,13 +705,14 @@ struct DateDivider: View {
 
 /// Shows its content only when the wait is long enough to notice.
 struct DelayedView<Content: View>: View {
+    var after: Duration = .milliseconds(350)
     @ViewBuilder let content: () -> Content
     @State private var visible = false
 
     var body: some View {
         ZStack { if visible { content() } }
             .task {
-                try? await Task.sleep(for: .milliseconds(350))
+                try? await Task.sleep(for: after)
                 if !Task.isCancelled { visible = true }
             }
     }
@@ -887,16 +888,8 @@ struct ComposerBar: View {
     /// Members matching the typed "@prefix" (empty prefix = first few).
     private var mentionSuggestions: [APIClient.GroupMember] {
         guard mentionActive else { return [] }
-        let q = mentionPrefix.lowercased()
-        var scored: [APIClient.GroupMember] = []
-        for m in mentionMembers {
-            let name = label(for: m).lowercased()
-            if q.isEmpty || name.contains(q) {
-                scored.append(m)
-                if scored.count >= 6 { break }
-            }
-        }
-        return scored
+        return MentionQuery.matches(mentionPrefix, in: mentionMembers.map { label(for: $0) })
+            .map { mentionMembers[$0] }
     }
 
     private func label(for m: APIClient.GroupMember) -> String {
@@ -944,7 +937,7 @@ struct ComposerBar: View {
         }
         .onChange(of: state.pendingMentionInsert) { _, label in
             guard let label else { return }
-            if !draft.isEmpty && !draft.hasSuffix(" ") { draft += " " }
+            if let last = draft.last, !last.isWhitespace { draft += " " }
             draft += "@\(label) "
             state.pendingMentionInsert = nil
         }
@@ -1156,8 +1149,9 @@ struct ComposerBar: View {
 
     private var inputField: some View {
         VStack(spacing: 4) {
-            if !mentionSuggestions.isEmpty {
-                mentionPopup
+            let suggestions = mentionSuggestions
+            if !suggestions.isEmpty {
+                mentionPopup(suggestions)
             }
             ZStack(alignment: .topLeading) {
                 MentionTextView(
@@ -1217,9 +1211,8 @@ struct ComposerBar: View {
 
     /// The popup never takes the keyboard: the field keeps it and passes
     /// ↑ ↓ Return Tab Esc on (`handleCommand`).
-    private var mentionPopup: some View {
-        let suggestions = mentionSuggestions
-        return VStack(alignment: .leading, spacing: 0) {
+    private func mentionPopup(_ suggestions: [APIClient.GroupMember]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(suggestions.enumerated()), id: \.element.jid) { index, member in
                 mentionRow(member, highlighted: index == highlighted(in: suggestions))
             }
@@ -1292,10 +1285,8 @@ struct ComposerBar: View {
 
     private func acceptMention(_ m: APIClient.GroupMember) {
         let label = label(for: m)
-        guard let range = MentionQuery.range(in: draft) else { return }
-        draft.removeSubrange(range)
-        if !draft.isEmpty && !draft.hasSuffix(" ") { draft += " " }
-        draft += "@\(label) "
+        guard let completed = MentionQuery.completed(draft, with: label) else { return }
+        draft = completed
         state.setMentionTarget(m.jid, label: label, for: chatJID)
         mentionActive = false
         mentionPrefix = ""

@@ -33,6 +33,19 @@ struct WhatsAppWorkApp: App {
                 // Without this, every inbound URL makes the WindowGroup open
                 // a second window; the open window takes the link instead.
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
+                .background {
+                    // Second keys for menu items, without listing those twice:
+                    // the one everybody tries for search, and ⌘+ without ⇧.
+                    Group {
+                        Button("Search") { state.searchOpen = true }
+                            .keyboardShortcut("f", modifiers: .command)
+                        Button("Bigger Text") { textSize = TranscriptTextSize.bigger(textSize) }
+                            .keyboardShortcut("=", modifiers: .command)
+                    }
+                    .opacity(0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
@@ -75,9 +88,6 @@ struct WhatsAppWorkApp: App {
                 Divider()
                 Button("Search…") { state.searchOpen = true }
                     .keyboardShortcut("k", modifiers: .command)
-                // The key everybody tries first.
-                Button("Find…") { state.searchOpen = true }
-                    .keyboardShortcut("f", modifiers: .command)
             }
             CommandGroup(before: .toolbar) {
                 Button("Bigger Text") { textSize = TranscriptTextSize.bigger(textSize) }
@@ -377,7 +387,9 @@ struct ConnectionStatus: View {
             if let reason = state.connectionNotice { return Notice(text: reason, color: .red) }
             // The login screen has its own line for these.
             guard style == .bar, state.connectionState != "logged_out" else { return nil }
-            return Notice(text: "Reconnecting… New messages arrive once WhatsApp is back.",
+            return Notice(text: state.connectionState == "offline"
+                            ? "Reconnecting… New messages arrive once WhatsApp is back."
+                            : "Connecting to WhatsApp…",
                           color: .orange, busy: true)
         default:
             return nil
@@ -394,17 +406,25 @@ struct ConnectionStatus: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(notice.color.opacity(0.5)))
                     .frame(maxWidth: 520)
                     .padding(.top, 10)
+            case .bar where notice.busy:
+                // Every launch connects and every wake reconnects, mostly
+                // within a second or two: not worth a flash.
+                DelayedView(after: .seconds(2)) { bar(notice) }
             case .bar:
-                VStack(spacing: 0) {
-                    Divider()
-                    content(notice)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(notice.color.opacity(0.12))
-                }
-                .background(.bar)
+                bar(notice)
             }
         }
+    }
+
+    private func bar(_ notice: Notice) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+            content(notice)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(notice.color.opacity(0.12))
+        }
+        .background(.bar)
     }
 
     private func content(_ notice: Notice) -> some View {

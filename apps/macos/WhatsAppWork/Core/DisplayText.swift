@@ -187,14 +187,35 @@ enum SearchSnippet {
 enum MentionQuery {
     private static let pattern = #"(?:^|\s)@([\p{L}\p{M}\p{N}_]*)$"#
 
-    /// Range of the whole token, its leading space included.
-    static func range(in draft: String) -> Range<String.Index>? {
-        draft.range(of: pattern, options: .regularExpression)
+    private static func at(in draft: String) -> String.Index? {
+        guard let range = draft.range(of: pattern, options: .regularExpression) else { return nil }
+        return draft[range].firstIndex(of: "@")
     }
 
     /// What was typed after the "@"; nil when no mention is being typed.
     static func prefix(in draft: String) -> String? {
-        guard let range = range(in: draft), let at = draft[range].firstIndex(of: "@") else { return nil }
-        return String(draft[draft.index(after: at)..<range.upperBound])
+        at(in: draft).map { String(draft[draft.index(after: $0)...]) }
+    }
+
+    /// The draft with the unfinished "@name" completed. What stands before
+    /// the "@" stays: a mention may start a line.
+    static func completed(_ draft: String, with label: String) -> String? {
+        at(in: draft).map { draft[..<$0] + "@\(label) " }
+    }
+
+    /// Positions in `names` to suggest: names with a word that starts with
+    /// the typed text first, then names containing it, each in list order.
+    static func matches(_ typed: String, in names: [String], limit: Int = 6) -> [Int] {
+        guard !typed.isEmpty else { return Array(names.indices.prefix(limit)) }
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        var starting: [Int] = [], containing: [Int] = []
+        for (index, name) in names.enumerated() {
+            guard name.range(of: typed, options: options) != nil else { continue }
+            let starts = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .contains { $0.range(of: typed, options: options.union(.anchored)) != nil }
+            if starts { starting.append(index) } else { containing.append(index) }
+            if starting.count == limit { break }
+        }
+        return Array((starting + containing).prefix(limit))
     }
 }

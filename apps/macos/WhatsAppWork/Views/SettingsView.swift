@@ -11,6 +11,9 @@ struct SettingsView: View {
     @AppStorage("transcriptDensity") private var density = "compact"
     @AppStorage("showMemberPanel") private var showMemberPanel = true
 
+    /// Said here: a toast would appear in the other window.
+    @State private var linksClaimed = false
+
     private static let notificationSettings =
         URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
 
@@ -48,9 +51,13 @@ struct SettingsView: View {
             }
             Section("Links") {
                 LabeledContent("wa.me and whatsapp:// links") {
-                    Button("Open in This App") {
-                        LinkHandler.claim()
-                        state.toast = "wa.me links now open in WhatsApp Work"
+                    if linksClaimed {
+                        Text("Now open in this app").foregroundStyle(.secondary)
+                    } else {
+                        Button("Open in This App") {
+                            LinkHandler.claim()
+                            linksClaimed = true
+                        }
                     }
                 }
             }
