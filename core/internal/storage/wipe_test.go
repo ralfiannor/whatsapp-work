@@ -72,3 +72,37 @@ func TestWipeLeavesNothingBehind(t *testing.T) {
 		t.Error("a message without a chat was accepted: foreign keys are off")
 	}
 }
+
+// WhatsApp's "-" for "no name" was stored as a name until v19.
+func TestMigrationV19DropsTheDash(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	st, err := storage.Open(ctx, dir, nil)
+	must(t, err)
+	group := "120363000000000001@g.us"
+	must(t, st.EnsureChat(ctx, chat(cPeer, core.KindDirect, "-")))
+	must(t, st.EnsureChat(ctx, chat(group, core.KindGroup, "-")))
+	_, err = st.UpsertContacts(ctx, []core.Contact{{JID: cPeer, PushName: "-"}})
+	must(t, err)
+	_, err = openRaw(t, st).Exec(`DELETE FROM schema_migrations WHERE version = 19`)
+	must(t, err)
+	must(t, st.Close())
+
+	st, err = storage.Open(ctx, dir, nil)
+	must(t, err)
+	t.Cleanup(func() { st.Close() })
+	c, err := st.GetChat(ctx, cPeer)
+	must(t, err)
+	if want := core.FallbackChatName(cPeer, core.KindDirect); c.DisplayName != want {
+		t.Errorf("chat is titled %q, want %q", c.DisplayName, want)
+	}
+	if g, err := st.GetChat(ctx, group); err != nil || g.DisplayName != "-" {
+		t.Errorf("a group may be called that: %+v, %v", g, err)
+	}
+	cs, err := st.ListContacts(ctx, "", 10)
+	must(t, err)
+	for _, contact := range cs {
+		if contact.PushName != "" {
+			t.Errorf("push name %q", contact.PushName)
+		}
+	}
+}

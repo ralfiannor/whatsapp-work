@@ -1,7 +1,11 @@
 package whatsapp
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -156,5 +160,57 @@ func TestHistoryWaitsForTheQueue(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("a shutdown does not end the wait")
+	}
+}
+
+// The retry store holds the text of sent messages. After a logout it is in
+// no file any more, and neither after one that a crash interrupted.
+func TestLogoutRemovesSentTextFromDisk(t *testing.T) {
+	ctx := context.Background()
+	to, _ := types.ParseJID(fixMember)
+	onDisk := func(dir string) (n int) {
+		for _, name := range []string{"session.db", "session.db-wal"} {
+			b, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			n += bytes.Count(b, []byte("confidential"))
+		}
+		return n
+	}
+	linked := func(dir string) *Client {
+		c := pairedClientIn(t, dir)
+		for i := range 20 {
+			msg := &waE2E.Message{Conversation: proto.String(fmt.Sprintf("confidential %d", i))}
+			if err := c.client().DangerousInternals().AddRecentMessage(ctx, to, fmt.Sprintf("M%d", i), msg, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if onDisk(dir) == 0 {
+			t.Fatal("the test cannot see the stored text")
+		}
+		return c
+	}
+
+	dir := t.TempDir()
+	if err := linked(dir).Logout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := onDisk(dir); n != 0 {
+		t.Errorf("after a logout the text is still %d times on the disk", n)
+	}
+
+	dir = t.TempDir()
+	c := linked(dir)
+	if err := c.device().Delete(ctx); err != nil { // and nothing after it
+		t.Fatal(err)
+	}
+	next, err := New(ctx, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { next.sessDB.Close() })
+	if n := onDisk(dir); n != 0 {
+		t.Errorf("after the next start the text is still %d times on the disk", n)
 	}
 }

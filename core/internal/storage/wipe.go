@@ -50,8 +50,12 @@ func (s *Store) Wipe(ctx context.Context) (err error) {
 		return fmt.Errorf("storage: wipe: %w", err)
 	}
 	defer func() {
-		if _, e := conn.ExecContext(context.WithoutCancel(ctx), `PRAGMA foreign_keys = ON`); e != nil {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn }) // never reuse it unchecked
+		// The pragma is ignored without an error while a cancelled transaction
+		// is still rolling back: read it, and drop a connection left unchecked.
+		ctx, on := context.WithoutCancel(ctx), 0
+		_, _ = conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
+		if e := conn.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&on); e != nil || on == 0 {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
 	if err := wipeTables(ctx, conn); err != nil {

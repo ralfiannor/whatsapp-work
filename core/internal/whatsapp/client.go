@@ -111,7 +111,8 @@ func New(ctx context.Context, dataDir string, lg *slog.Logger) (*Client, error) 
 	dsn := path +
 		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)" +
 		// Overwrite what is deleted: the retry store holds the text of sent
-		// messages for a week, and a logout has to take it along.
+		// messages for a week, and a logout has to take it along
+		// (clearSessionLog does the rest).
 		"&_pragma=secure_delete(ON)"
 	// whatsmeow internal logging stays at warn: it can be chatty, and this
 	// app's policy is to never risk logging conversation content.
@@ -128,6 +129,12 @@ func New(ctx context.Context, dataDir string, lg *slog.Logger) (*Client, error) 
 	dev, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("whatsapp: first device: %w", err)
+	}
+	if dev.ID == nil {
+		// Unlinked from the phone, or cut short in the middle of a logout.
+		if err := clearSessionLog(ctx, sessDB); err != nil {
+			lg.Warn("whatsapp: session log", "err", err)
+		}
 	}
 
 	// Pairing identity: mimic WhatsApp Web (Chrome). whatsmeow's defaults
@@ -432,6 +439,19 @@ func (c *Client) Disconnect() {
 	}
 }
 
+// clearSessionLog empties session.db-wal. What is deleted is overwritten in
+// new pages of that file, while the old ones stay readable further up.
+func clearSessionLog(ctx context.Context, db *sql.DB) error {
+	var busy, pages, copied int
+	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &pages, &copied); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return errors.New("session.db is in use")
+	}
+	return nil
+}
+
 // Logout removes the session server-side and deletes local session data.
 // Without a session (the phone already unlinked us) there is nothing left to
 // remove, and the caller still gets to wipe its own data.
@@ -450,6 +470,11 @@ func (c *Client) Logout(ctx context.Context) error {
 		// account may be ingested any more.
 		cli.RemoveEventHandlers()
 		c.forgetDevice()
+		// Failing is no reason to report the logout as failed: the next start
+		// without a session tries again.
+		if err := clearSessionLog(context.WithoutCancel(ctx), c.sessDB); err != nil {
+			c.log.Warn("whatsapp: session log", "err", err)
+		}
 	}
 	c.setState(core.StateLoggedOut, "logout")
 	return nil

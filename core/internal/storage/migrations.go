@@ -29,6 +29,7 @@ var migrations = []struct {
 	{16, "drop pending rows of chatter in groups not marked work", migrationV16},
 	{17, "partial index over the rows still carrying an @lid sender", migrationV17},
 	{18, "mute deadline and pinned-chat index", migrationV18},
+	{19, "drop the push name that stands for none", migrationV19},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -527,4 +528,12 @@ const migrationV18 = `
 ALTER TABLE chats ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_chats_pinned
 	ON chats(last_message_ts DESC, jid DESC) WHERE is_pinned = 1;
+`
+
+// migrationV19: WhatsApp sends "-" for people without a push name, and it was
+// stored as one. An empty title shows the phone number, and the next name
+// pass fills in a real name.
+const migrationV19 = `
+UPDATE contacts SET push_name = '' WHERE push_name = '-';
+UPDATE chats SET display_name = '' WHERE kind = 'direct' AND display_name = '-';
 `

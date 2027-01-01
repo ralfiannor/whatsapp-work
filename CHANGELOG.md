@@ -35,7 +35,7 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
   with more than 20 people.
 - Drafts, and files waiting to be sent, are still there after quitting or
   updating the app. Quitting asks first when a message failed or is still
-  being sent.
+  being sent, and while the history is still syncing.
 
 ### Changed
 
@@ -98,8 +98,8 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
   - A recipient who cannot decrypt a message gets it again even after this
     app was restarted, instead of "Waiting for this message" for ever.
   - People who have not saved your number could see "-" as your name.
-- Messages WhatsApp had delivered while the app was quitting, or while the
-  first sync kept the database busy, were lost.
+- New messages WhatsApp had delivered while the app was quitting, or while
+  the first sync kept the database busy, were lost.
 - A reaction or snooze picked after moving to another message was applied to
   the message selected before.
 - Opening a chat whose messages could not be loaded marked it as read.
@@ -109,7 +109,10 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 - "Today" stayed above yesterday's messages in a chat left open overnight.
 - People were listed twice in search, and the second entry opened an empty
   chat.
-- Contacts without a name of their own were renamed to "-".
+- Contacts without a name of their own were renamed to "-". The first start
+  removes the "-" that is already stored (migration v19).
+- When the phone had unlinked this Mac, the old chats could still be in the
+  list after another account was linked.
 - Answers to events, added poll options and encrypted comments appeared as
   unsupported messages.
 - Logging out while the core was not running looked like a logout, although

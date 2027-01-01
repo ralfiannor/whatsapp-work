@@ -407,10 +407,6 @@ func (a *App) ingest(ctx context.Context, ev core.RawEvent) {
 		}
 	case core.EventPairSuccess:
 		a.signedOut = false
-		// From here on the data belongs to a session again.
-		if err := a.store.SetWipePending(ctx, false); err != nil {
-			a.ingestError("clear wipe mark", err)
-		}
 		if prev, err := a.store.LastAccount(ctx); err != nil {
 			a.ingestError("last account", err)
 		} else if prev != "" && bareJID(prev) != bareJID(e.JID) {
@@ -420,6 +416,11 @@ func (a *App) ingest(ctx context.Context, ev core.RawEvent) {
 			if err := a.wipeAccount(ctx); err != nil {
 				a.ingestError("wipe previous account", err)
 			}
+		}
+		// From here on the data belongs to a session again: an older promise
+		// to wipe, or the wipe above failing halfway, must not reach it.
+		if err := a.store.SetWipePending(ctx, false); err != nil {
+			a.ingestError("clear wipe mark", err)
 		}
 		a.ownJID.Store(e.JID)
 		if err := a.store.SetOwnJID(ctx, e.JID); err != nil {
