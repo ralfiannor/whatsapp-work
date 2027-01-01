@@ -890,6 +890,9 @@ for the latency a user sees on a 2018-class Mac, which was not measured.
 | `544cdc0`, run again | 228 ms | 58 ms | not recorded |
 | `58e23d1` | 205 ms | 55 ms | 15.2 ms |
 | `db349f5` | 195 ms | 60 ms | 15.9 ms |
+| `54f23eb` | 168 ms | 51 ms | 15.5 ms |
+| `386a5b3` | 236 ms | 65 ms | 22.8 ms |
+| `5bac087`, end of the pass | 236 ms | 65 ms | 20.8 ms |
 
 - **No regression**, and no claim of a gain: runners differ up to twofold, as
   the two runs of the same commit show. Since then the test also times a fixed

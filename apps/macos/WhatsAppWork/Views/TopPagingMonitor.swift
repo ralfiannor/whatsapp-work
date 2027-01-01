@@ -106,8 +106,7 @@ struct TopPagingMonitor: NSViewRepresentable {
         var onReachTop: @MainActor () async -> Bool = { false }
         weak var bridge: TranscriptScrollBridge?
         /// Only scrolling changes it: a message arriving at the end does not,
-        /// so the transcript knows whether to follow. Rows cannot tell — the
-        /// bottom row's onDisappear comes late or not at all on macOS.
+        /// so the transcript knows whether to follow.
         private(set) var atBottom = true
         /// About two lines: close enough to keep following new messages.
         private static let bottomTolerance: CGFloat = 40

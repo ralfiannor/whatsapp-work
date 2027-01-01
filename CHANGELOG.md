@@ -64,8 +64,7 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 - Chat rows, quotes, the inbox and notifications showed the marks of
   formatted text ("\*Reminder\*" instead of "Reminder").
 - Replying to the latest message, or writing a second line, no longer pushes
-  that message out of sight. New messages are followed reliably at the end of
-  a chat, and move nothing while you read further up.
+  that message out of sight.
 - Menu items such as New Chat bring the window back when it was closed.
 - Mention suggestions appear for names in any script, not only A–Z, and names
   starting with the typed letters come first. Completing a mention at the

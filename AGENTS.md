@@ -152,9 +152,11 @@ in a request path is a bug. Full-scan diagnostics (COUNT/GROUP BY) are for
   offset stays, content jumps; row heights settle over several passes), so
   every older-page prepend goes through `TranscriptScrollBridge`.
   `defaultScrollAnchor(.bottom)` does not position a List; open/switch
-  scrolls to the bottom sentinel explicitly. A row's `onDisappear` comes late
-  or not at all, so "is the reader at the end?" comes from the clip view
-  (`TopPagingMonitor.onBottomChange`).
+  scrolls to the bottom sentinel explicitly. "Is the reader at the end?" comes
+  from the clip view (`TranscriptScrollBridge.isAtBottom`). `proxy.scrollTo`
+  moves it inside SwiftUI's update: `@State` written from a bounds
+  notification there was lost, and the next message pulled the reader away
+  (`testTranscriptKeepsItsPlace`, macOS 15). Hand it over one turn later.
 - A `simultaneousGesture` on a whole row also fires for the buttons in it.
   Put it on the parts that open something.
 - User-facing times, media names and snooze choices come from
