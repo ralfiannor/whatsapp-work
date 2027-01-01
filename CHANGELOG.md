@@ -33,6 +33,9 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
   message's time for the full date.
 - An emoji button in the composer, and a filter in the member panel of groups
   with more than 20 people.
+- Drafts, and files waiting to be sent, are still there after quitting or
+  updating the app. Quitting asks first when a message failed or is still
+  being sent.
 
 ### Changed
 
@@ -88,6 +91,41 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
   the installed one, an update that needs a newer macOS is refused, and one
   that could not be installed is offered as a download instead of being
   announced as ready again and again.
+- Sending:
+  - Text typed with an audio file never reached the recipient. Such a file
+    now goes as a document, which shows the text.
+  - Text typed with a document is sent the way the official apps do it.
+  - A recipient who cannot decrypt a message gets it again even after this
+    app was restarted, instead of "Waiting for this message" for ever.
+  - People who have not saved your number could see "-" as your name.
+- Messages WhatsApp had delivered while the app was quitting, or while the
+  first sync kept the database busy, were lost.
+- A reaction or snooze picked after moving to another message was applied to
+  the message selected before.
+- Opening a chat whose messages could not be loaded marked it as read.
+- A `wa.me` link with text replaced the draft in its chat. The text is now
+  added below it.
+- `⌘V` in the search sheet attached a copied picture to the chat behind it.
+- "Today" stayed above yesterday's messages in a chat left open overnight.
+- People were listed twice in search, and the second entry opened an empty
+  chat.
+- Contacts without a name of their own were renamed to "-".
+- Answers to events, added poll options and encrypted comments appeared as
+  unsupported messages.
+- Logging out while the core was not running looked like a logout, although
+  nothing was unlinked or deleted. It now says so.
+
+### Security
+
+- Logging out left the text of deleted messages readable in the database
+  file. The file is now rebuilt empty, also when the app was quit halfway.
+- Files saved from a chat are marked as downloaded, so macOS checks apps and
+  scripts in them before they run. File names can no longer hide their
+  extension behind characters that reverse the writing direction.
+- A group member with a modified client could delete other people's messages
+  on this Mac.
+- Only web pages, mail addresses and WhatsApp chats are links in a message.
+  Addresses that mount a server or run a shortcut are plain text.
 
 ### Planned
 

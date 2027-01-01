@@ -267,6 +267,9 @@ final class UpdateManager: ObservableObject {
         NSApp.terminate(nil)
     }
 
+    /// The quit was called off. A later one is not a restart.
+    func restartCancelled() { relaunchAfterInstall = false }
+
     /// Called while the app quits, after the core has stopped. Never throws
     /// at the user: a failed swap leaves the old app untouched and the next
     /// launch simply checks again.

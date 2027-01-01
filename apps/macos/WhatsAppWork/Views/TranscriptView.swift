@@ -102,7 +102,8 @@ struct TranscriptView: View {
                             pageRenderVersion: state.selectedMessagePageRenderVersion,
                             anchorRequest: state.anchorRequest,
                             namesVersion: state.contactNamesVersion, ownJID: state.ownJID,
-                            ownReactors: state.ownReactorJIDs(in: chatJID))
+                            ownReactors: state.ownReactorJIDs(in: chatJID),
+                            today: Calendar.current.startOfDay(for: Date()))
                     .overlay(alignment: .bottom) { ToastView() }
                 Divider()
                 ComposerBar(chatJID: chatJID, fontSize: fontSize, mediaSubmitAction: state.mediaSubmit)
@@ -336,6 +337,8 @@ private struct MessageList: View, Equatable {
     var ownJID: String?
     /// Arrives with the member list, after the rows: marks own reactions.
     var ownReactors: Set<String>
+    /// "Today" turns into "Yesterday" overnight, with no row changing.
+    var today: Date
 
     @EnvironmentObject private var state: AppState
     @State private var loadingOlder = false
@@ -350,6 +353,11 @@ private struct MessageList: View, Equatable {
     @State private var snoozeFor: Int64?
     @State private var reactFor: Int64?
     @State private var scrollBridge = TranscriptScrollBridge()
+    /// The jump that is loading history, and how much it has loaded: 3,000
+    /// messages, or it would go on to the first one of the chat.
+    @State private var pagedFor: AppState.PendingAnchor?
+    @State private var pagesForAnchor = 0
+    private static let maxPagesForAnchor = 60
     @FocusState private var listFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -360,7 +368,7 @@ private struct MessageList: View, Equatable {
             && lhs.pageRenderVersion == rhs.pageRenderVersion
             && lhs.anchorRequest == rhs.anchorRequest
             && lhs.namesVersion == rhs.namesVersion && lhs.ownJID == rhs.ownJID
-            && lhs.ownReactors == rhs.ownReactors
+            && lhs.ownReactors == rhs.ownReactors && lhs.today == rhs.today
     }
 
     /// "HH:mm" — seconds carried no scanning value and cost column width.
@@ -389,7 +397,7 @@ private struct MessageList: View, Equatable {
                     ForEach(Array(messages.enumerated()), id: \.element.id) { idx, m in
                         VStack(spacing: 0) {
                             if idx == 0 || !Self.sameDay(messages[idx - 1].timestamp, m.timestamp) {
-                                DateDivider(timestamp: m.timestamp)
+                                DateDivider(timestamp: m.timestamp, today: today)
                             }
                             if case let .some(.row(rowID, count)) = unreadMarker,
                                rowID == m.id {
@@ -429,6 +437,12 @@ private struct MessageList: View, Equatable {
                 Task { await state.commitRead(chatJID, source: .transcriptFocus) }
             })
             .defaultScrollAnchor(.bottom)
+            // The panels name no message: left open, they would act on the
+            // one selected before.
+            .onChange(of: selectedRowID) { _, _ in
+                snoozeFor = nil
+                reactFor = nil
+            }
             .onKeyPress("d") { actOnSelection { await state.markDone($0) } }
             .onKeyPress("s") { if selectedRowID != nil { snoozeFor = selectedRowID; reactFor = nil }
                 return selectedRowID != nil ? .handled : .ignored }
@@ -655,12 +669,20 @@ private struct MessageList: View, Equatable {
             // A page already in flight re-resolves via onChange(of: count);
             // its busy "false" is not the end of history.
             guard !loadingOlder else { return }
+            if pagedFor != anchor { (pagedFor, pagesForAnchor) = (anchor, 0) }
+            guard pagesForAnchor < Self.maxPagesForAnchor else {
+                state.pendingAnchor = nil
+                pagedFor = nil
+                state.toast = "That message is too far back to show here"
+                return
+            }
+            pagesForAnchor += 1
             Task {
                 let loaded = await loadOlder(holdingPosition: true)
                 if !loaded, state.pendingAnchor == anchor {
                     // loadOlder made no progress: end of history, target absent.
                     state.pendingAnchor = nil
-                    state.toast = "Message is older than the loaded history — try ⌘K search"
+                    state.toast = "That message is not on this Mac"
                 }
             }
             return
@@ -715,9 +737,10 @@ private struct MessageList: View, Equatable {
 /// Centered typographic day marker — the only separator between days.
 struct DateDivider: View {
     let timestamp: Int64
+    let today: Date
 
     var body: some View {
-        Text(DisplayDate.day(timestamp))
+        Text(DisplayDate.day(timestamp, now: today))
             .font(.system(size: 11, weight: .semibold, design: .monospaced))
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity)
@@ -1169,10 +1192,12 @@ struct ComposerBar: View {
     private func removeAttachment(_ url: URL) {
         mediaSubmitAction.noteCompositionChanged(for: chatJID)
         state.stagedFiles[chatJID]?.removeAll { $0 == url }
+        AppState.discardPastedImages([url])
     }
 
     private func removeAllAttachments() {
         mediaSubmitAction.noteCompositionChanged(for: chatJID)
+        AppState.discardPastedImages(attachments)
         state.stagedFiles[chatJID] = nil
     }
 

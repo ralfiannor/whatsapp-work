@@ -307,13 +307,10 @@ struct IRCLineText: View {
     /// LID form while the list has the phone number.
     static func resolvingMentions(in text: String, mentioned: [String],
                                   name: (String) -> String) -> String? {
-        var tokens: [Range<String.Index>] = []
-        var search = text.startIndex
-        while let r = text.range(of: "@[0-9]{5,}", options: .regularExpression,
-                                 range: search..<text.endIndex) {
-            tokens.append(r)
-            search = r.upperBound
-        }
+        // One pass: searching on from every hit took seconds for a message
+        // made of thousands of them.
+        let tokens = (numericMention?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? [])
+            .compactMap { Range($0.range, in: text) }
         guard !tokens.isEmpty else { return nil }
         let owners = tokens.map { token in
             let number = text[token].dropFirst()
@@ -333,12 +330,24 @@ struct IRCLineText: View {
         return out == text ? nil : out
     }
 
+    private static let numericMention = try? NSRegularExpression(pattern: "@[0-9]{5,}")
+
+    /// Web pages, mail addresses and chats. The detector also links schemes
+    /// that mount a server or run a shortcut, and messages come from anybody.
+    static func opens(_ url: URL) -> Bool {
+        ["http", "https", "mailto"].contains(url.scheme?.lowercased())
+            || AppState.parseWhatsAppChatLink(url) != nil
+    }
+
     /// Splits a string into alternating non-link / link pieces; every URL the
     /// detector finds becomes clickable, even mid-sentence.
     static func linkPieces(_ text: String) -> [(String, URL?)] {
-        guard let detector = MessageTextRenderer.linkDetector else { return [(text, nil)] }
+        // No link is without one of these, and a message can have thousands
+        // of formatted pieces.
+        guard text.utf8.contains(where: { $0 == UInt8(ascii: ".") || $0 == UInt8(ascii: ":") }),
+              let detector = MessageTextRenderer.linkDetector else { return [(text, nil)] }
         let full = NSRange(text.startIndex..., in: text)
-        let matches = detector.matches(in: text, range: full).filter { $0.url != nil }
+        let matches = detector.matches(in: text, range: full).filter { $0.url.map(opens) == true }
         guard !matches.isEmpty else { return [(text, nil)] }
         var out: [(String, URL?)] = []
         var cursor = text.startIndex
@@ -363,7 +372,8 @@ struct IRCLineText: View {
     /// with word boundaries so emails/domains stay plain.
     static func mentionStyled(_ text: String, ownPart: String, labels: Set<String>,
                               fontSize: Double = 12.5) -> AttributedString {
-        guard !text.isEmpty else { return AttributedString(text) }
+        // Every mention has one; without it there is no pattern to build.
+        guard text.utf8.contains(UInt8(ascii: "@")) else { return AttributedString(text) }
         var needles = labels
         if !ownPart.isEmpty {
             needles.insert("@" + ownPart)

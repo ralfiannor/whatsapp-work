@@ -65,7 +65,10 @@ struct WhatsAppWorkApp: App {
                 Button("Copy") { responderActions.perform(.copy) }
                     .keyboardShortcut("c", modifiers: .command)
                 Button("Paste") {
-                    if !state.handlePaste() { responderActions.perform(.paste) }
+                    // With a sheet open the composer behind it still counts
+                    // as focused, but the text goes into the sheet.
+                    let composing = NSApp.keyWindow?.firstResponder is ComposerTextView
+                    if !composing || !state.handlePaste() { responderActions.perform(.paste) }
                 }
                     .keyboardShortcut("v", modifiers: .command)
                 Button("Paste and Match Style") { responderActions.perform(.pasteAndMatchStyle) }
@@ -256,6 +259,8 @@ enum LinkHandler {
 /// conversation (previously the click only activated the app).
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     static var state: AppState?
+    /// The click that started the app comes before its state exists.
+    static var clickedChat: String?
 
     override init() {
         super.init()
@@ -325,6 +330,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let state = AppDelegate.state {
+            if let warning = QuitWarning.text(messages: state.unsentMessageCount(), sendingFile: state.sendingMedia) {
+                let alert = NSAlert()
+                alert.messageText = "Quit before everything is sent?"
+                alert.informativeText = warning
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true
+                guard alert.runModal() == .alertSecondButtonReturn else {
+                    state.updater.restartCancelled()
+                    return .terminateCancel
+                }
+            }
+            state.keepDrafts()
+        }
         // Note edits are saved on a short debounce; don't lose the last one.
         AppDelegate.state?.notes.flush()
         // Synchronous: an async stop loses the race with process exit and
@@ -342,8 +361,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let info = response.notification.request.content.userInfo
         if let chat = info[AppState.notificationChatKey] as? String {
             Task { @MainActor in
+                guard let state = AppDelegate.state else {
+                    AppDelegate.clickedChat = chat
+                    return
+                }
                 MainWindow.show()
-                await AppDelegate.state?.openChat(fromNotification: chat)
+                await state.openChat(fromNotification: chat)
             }
         }
         completionHandler()
@@ -389,6 +412,10 @@ struct RootView: View {
             // copy of the app to take the lock.
             guard !WhatsAppWorkApp.isUnitTestHost() else { return }
             state.boot()
+            if let chat = AppDelegate.clickedChat {
+                AppDelegate.clickedChat = nil
+                Task { await state.openChat(fromNotification: chat) }
+            }
         }
     }
 }

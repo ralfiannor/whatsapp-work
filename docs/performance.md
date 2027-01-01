@@ -935,3 +935,16 @@ highest round. Both versions carry SQLite 3.54.1.
 
 `modernc.org/libc` must be the version the driver's own `go.mod` names
 (v1.80.1 here): `go get -u` moves it past that, as it had for v1.61.0.
+
+## Wiping the database at logout — 2027-01-01
+
+Machine: Linux, 4 cores, Go 1.26.12. 100,000 synthetic messages with their
+search index, one run each:
+
+| | Time | `app.db` afterwards |
+|---|---:|---:|
+| `DELETE` from every table (until now) | 4.4 s | 60 MB, text still readable |
+| Rebuild the search index, delete without row-by-row checks, `VACUUM`, truncate the WAL | 0.06 s | 0.15 MB, empty |
+
+Foreign keys are off on that one connection during the wipe: with them on,
+SQLite deletes row by row. Every table goes, so nothing is left to refer to.
