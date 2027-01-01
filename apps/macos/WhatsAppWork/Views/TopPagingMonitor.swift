@@ -16,13 +16,43 @@ enum TopPagingThreshold {
 /// here; the view calls `holdPositionForPrepend()` right after the older page
 /// was merged into state — same main-actor turn, before SwiftUI lays the new
 /// rows out.
+///
+/// It also knows whether the reader is at the latest message. Only the jump
+/// button observes that: in the list's own state, each change would build
+/// every loaded row again.
 @MainActor
-final class TranscriptScrollBridge {
+final class TranscriptScrollBridge: ObservableObject {
     fileprivate weak var probe: TopPagingMonitor.ProbeView?
 
-    /// Is the latest message in sight right now? Decisions ask here: a copy
-    /// kept in view state is a turn behind.
+    /// Is the latest message in sight right now? Decisions ask here; the
+    /// published copy is a turn behind.
     var isAtBottom: Bool { probe?.atBottom ?? true }
+
+    @Published private(set) var isReadingHistory = false
+    /// The newest message when others began to arrive below the reader; nil
+    /// while nothing new is waiting.
+    @Published private(set) var seenThrough: Int64?
+
+    /// Messages were added after the row `last`, out of the reader's sight.
+    func messagesArrived(after last: Int64?) {
+        if seenThrough == nil { seenThrough = last }
+    }
+
+    func resetForNewTranscript() {
+        seenThrough = nil
+        isReadingHistory = false // until the probe says otherwise
+    }
+
+    /// Next turn: a jump to a message scrolls in the middle of SwiftUI's own
+    /// update, and a change made to view state there does not arrive.
+    fileprivate func positionChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let atBottom = self.isAtBottom
+            if self.isReadingHistory == atBottom { self.isReadingHistory = !atBottom }
+            if atBottom, self.seenThrough != nil { self.seenThrough = nil }
+        }
+    }
 
     func holdPositionForPrepend() {
         probe?.holdBottomDistance()
@@ -46,11 +76,6 @@ struct TopPagingMonitor: NSViewRepresentable {
     /// a new chat re-arms the initial-layout guard.
     var chatJID: String
     var bridge: TranscriptScrollBridge
-    /// The reader scrolled to the latest message (true) or away from it. Only
-    /// scrolling changes it: a message arriving at the end does not, so the
-    /// transcript knows whether to follow. Rows cannot tell — the bottom
-    /// row's onDisappear comes late or not at all on macOS.
-    var onBottomChange: @MainActor (Bool) -> Void = { _ in }
     /// Fetches one older page; true when rows were prepended.
     var onReachTop: @MainActor () async -> Bool
 
@@ -66,7 +91,7 @@ struct TopPagingMonitor: NSViewRepresentable {
 
     private func update(_ view: ProbeView) {
         view.onReachTop = onReachTop
-        view.onBottomChange = onBottomChange
+        view.bridge = bridge
         bridge.probe = view
         if view.chatJID != chatJID {
             view.chatJID = chatJID
@@ -79,7 +104,10 @@ struct TopPagingMonitor: NSViewRepresentable {
 
     final class ProbeView: NSView {
         var onReachTop: @MainActor () async -> Bool = { false }
-        var onBottomChange: @MainActor (Bool) -> Void = { _ in }
+        weak var bridge: TranscriptScrollBridge?
+        /// Only scrolling changes it: a message arriving at the end does not,
+        /// so the transcript knows whether to follow. Rows cannot tell — the
+        /// bottom row's onDisappear comes late or not at all on macOS.
         private(set) var atBottom = true
         /// About two lines: close enough to keep following new messages.
         private static let bottomTolerance: CGFloat = 40
@@ -186,13 +214,7 @@ struct TopPagingMonitor: NSViewRepresentable {
             let nowAtBottom = documentHeight - clip.bounds.maxY < Self.bottomTolerance
             if nowAtBottom != atBottom {
                 atBottom = nowAtBottom
-                // Next turn: a jump to a message scrolls in the middle of
-                // SwiftUI's own update, and what the callback writes to view
-                // state there does not arrive.
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.onBottomChange(self.atBottom)
-                }
+                bridge?.positionChanged()
             }
             let atTop = clip.bounds.minY <= TopPagingThreshold.atTopBound(visibleHeight: clip.bounds.height)
             guard atTop else {

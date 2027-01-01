@@ -282,6 +282,35 @@ struct TranscriptView: View {
     }
 }
 
+/// Back to the latest message, with the number that arrived meanwhile.
+private struct JumpButton: View {
+    @ObservedObject var bridge: TranscriptScrollBridge
+    let messages: [Message]
+    let jump: () -> Void
+
+    var body: some View {
+        if bridge.isReadingHistory {
+            let newBelow = NewMessagesBelow.count(after: bridge.seenThrough, in: messages)
+            Button(action: jump) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.down")
+                    if newBelow > 0 { Text("\(newBelow) new") }
+                }
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .foregroundStyle(newBelow > 0 ? Color.accentColor : .secondary)
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(Capsule().fill(.regularMaterial)
+                    .overlay(Capsule().strokeBorder(.quaternary)))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 18).padding(.bottom, 10)
+            .help("Jump to the latest message")
+            .accessibilityLabel(newBelow > 0 ? "\(newBelow) new messages, jump to latest" : "Jump to latest message")
+        }
+    }
+}
+
 /// Why a transcript has no rows.
 enum TranscriptPhase { case loading, failed, loaded }
 
@@ -310,11 +339,6 @@ private struct MessageList: View, Equatable {
 
     @EnvironmentObject private var state: AppState
     @State private var loadingOlder = false
-    /// Shows or hides the jump button; `scrollBridge.isAtBottom` decides.
-    @State private var atBottom = true
-    /// The newest message when others began to arrive below the reader; nil
-    /// while nothing new is waiting.
-    @State private var seenThrough: Int64?
     @State private var jumping = false
     @State private var flashID: Int64?
     /// Increments on every flash; the expiry task only clears the flash if
@@ -397,10 +421,6 @@ private struct MessageList: View, Equatable {
             // a sentinel row's onAppear (which never fires on macOS).
             .background(
                 TopPagingMonitor(chatJID: chatJID, bridge: scrollBridge,
-                                 onBottomChange: { isAtBottom in
-                                     atBottom = isAtBottom
-                                     if isAtBottom { seenThrough = nil }
-                                 },
                                  onReachTop: { await automaticTopPaging(proxy) })
             )
             .focused($listFocused)
@@ -429,8 +449,12 @@ private struct MessageList: View, Equatable {
                 if messages.isEmpty { placeholder }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !atBottom && !messages.isEmpty && snoozeFor == nil && reactFor == nil {
-                    jumpButton(proxy)
+                if !messages.isEmpty && snoozeFor == nil && reactFor == nil {
+                    JumpButton(bridge: scrollBridge, messages: messages) {
+                        withAnimation(reduceMotion ? nil : .default) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    }
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -448,8 +472,8 @@ private struct MessageList: View, Equatable {
                 // Negative ids are messages just sent from here: always show.
                 if scrollBridge.isAtBottom || (messages.last?.id ?? 0) < 0 {
                     proxy.scrollTo("bottom", anchor: .bottom)
-                } else if seenThrough == nil {
-                    seenThrough = old
+                } else {
+                    scrollBridge.messagesArrived(after: old)
                 }
             }
             .onAppear {
@@ -472,36 +496,12 @@ private struct MessageList: View, Equatable {
                 selectedRowID = nil
                 snoozeFor = nil
                 reactFor = nil
-                seenThrough = nil
-                atBottom = true // until the scroll monitor says otherwise
+                scrollBridge.resetForNewTranscript()
                 // The list outlives chat switches: reading history in one
                 // chat must not leave the next one parked mid-transcript.
                 showLatestUnlessAnchored(proxy)
             }
         }
-    }
-
-    private func jumpButton(_ proxy: ScrollViewProxy) -> some View {
-        let newBelow = NewMessagesBelow.count(after: seenThrough, in: messages)
-        return Button {
-            seenThrough = nil
-            withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo("bottom", anchor: .bottom) }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "arrow.down")
-                if newBelow > 0 { Text("\(newBelow) new") }
-            }
-            .font(.system(size: 12, weight: .bold, design: .monospaced))
-            .foregroundStyle(newBelow > 0 ? Color.accentColor : .secondary)
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Capsule().fill(.regularMaterial)
-                .overlay(Capsule().strokeBorder(.quaternary)))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .padding(.trailing, 18).padding(.bottom, 10)
-        .help("Jump to the latest message")
-        .accessibilityLabel(newBelow > 0 ? "\(newBelow) new messages, jump to latest" : "Jump to latest message")
     }
 
     /// An empty transcript always says why.
@@ -537,7 +537,6 @@ private struct MessageList: View, Equatable {
     /// last id) only runs at the end of the transcript.
     private func showLatestUnlessAnchored(_ proxy: ScrollViewProxy) {
         guard state.pendingAnchor?.chatJID != chatJID else { return }
-        atBottom = true
         DispatchQueue.main.async {
             proxy.scrollTo("bottom", anchor: .bottom)
         }

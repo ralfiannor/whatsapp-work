@@ -115,17 +115,25 @@ final class UISnapshotTests: XCTestCase {
         try await Task.sleep(for: .seconds(0.8))
         XCTAssertGreaterThan(belowViewport(), 500, "jumped to an older message")
         let probe = try XCTUnwrap(Self.views(TopPagingMonitor.ProbeView.self, in: window).first)
+        let bridge = try XCTUnwrap(probe.bridge)
         XCTAssertFalse(probe.atBottom, "the monitor saw the reader leave the end")
+        XCTAssertTrue(bridge.isReadingHistory, "the jump button shows")
+        XCTAssertNil(bridge.seenThrough, "and nothing new waits below")
         let place = clip.bounds.minY
         let moves = ScrollTrace(clip)
         state.messagesByChat[Fixture.group]?.append(Fixture.laterMessage)
         try await Task.sleep(for: .seconds(0.6))
         XCTAssertEqual(clip.bounds.minY, place, accuracy: 2,
                        "reading history, a new message moves nothing. Moved by:\n" + moves.report)
+        XCTAssertEqual(bridge.seenThrough, Fixture.lateMessage.id, "the button counts from the last one seen")
+        XCTAssertEqual(NewMessagesBelow.count(after: bridge.seenThrough,
+                                              in: state.messagesByChat[Fixture.group] ?? []), 1)
 
         clip.scroll(to: NSPoint(x: clip.bounds.minX, y: clip.bounds.minY + belowViewport()))
         try await Task.sleep(for: .seconds(0.4))
         XCTAssertTrue(probe.atBottom, "the monitor saw the reader come back")
+        XCTAssertFalse(bridge.isReadingHistory)
+        XCTAssertNil(bridge.seenThrough)
         state.messagesByChat[Fixture.group]?.append(Fixture.latestMessage)
         try await Task.sleep(for: .seconds(0.6))
         XCTAssertLessThan(belowViewport(), 40, "back at the end, new messages are followed again")
@@ -228,7 +236,7 @@ final class UISnapshotTests: XCTestCase {
 
         let long = try await openState(chat: Fixture.group)
         long.messagesByChat[Fixture.group] = Fixture.manyMessages(200)
-        try await render("19-new-messages-below", RootView().environmentObject(long), into: folder) {
+        try await render("19-new-messages-below", RootView().environmentObject(long), into: folder, settle: 2) {
             long.pendingAnchor = .init(chatJID: Fixture.group, messageID: "FIXTURE10060")
             long.messagesByChat[Fixture.group]?.removeFirst() // a new count resolves the anchor
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
@@ -330,7 +338,7 @@ final class UISnapshotTests: XCTestCase {
     /// Hosts the view in a real window, lets it settle, runs `change`, lets it
     /// settle again and saves the window (and its sheet, if one is open).
     private func render(_ name: String, _ view: some View, size: NSSize? = UISnapshotTests.regular,
-                        into folder: URL,
+                        into folder: URL, settle: Double = 1.2,
                         change: (() -> Void)? = nil) async throws {
         let host = NSHostingView(rootView: view)
         let window = makeWindow(host, size: size ?? host.fittingSize)
@@ -339,7 +347,7 @@ final class UISnapshotTests: XCTestCase {
         try await Task.sleep(for: .seconds(1.2))
         if let change {
             change()
-            try await Task.sleep(for: .seconds(1.2))
+            try await Task.sleep(for: .seconds(settle))
         }
         try save(window, as: name, into: folder)
         if let sheet = window.attachedSheet {
