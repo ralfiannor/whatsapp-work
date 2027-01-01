@@ -52,7 +52,7 @@ jobs:
           APP="$RUNNER_TEMP/WhatsApp Work.app"
           ./scripts/build-app-clt.sh "$APP"
           codesign --verify --deep --strict "$APP"
-          lipo -archs "$APP/Contents/MacOS/"*
+          for binary in "$APP/Contents/MacOS/"*; do lipo "$binary" -verify_arch arm64 x86_64; done
           "$APP/Contents/MacOS/whatsapp-core" -version
 
   app:

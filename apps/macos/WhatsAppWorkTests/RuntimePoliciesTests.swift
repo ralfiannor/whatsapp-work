@@ -769,20 +769,25 @@ final class RuntimePoliciesTests: XCTestCase {
     func testSidecarThatCannotOpenItsDatabaseSaysSoInsteadOfRestartingForEver() async {
         let lifecycle = SidecarLifecycleProbe()
         let sidecar = makeLifecycleTestSidecar(lifecycle, assertions: SleepAssertionProbe())
-        let firstProcess = expectation(description: "first process spawned")
-        lifecycle.expectProcess(1, firstProcess)
+        // The start-up timeout is armed last: only from then on is the end of
+        // the process noticed.
+        func spawned(_ count: Int) async {
+            let process = expectation(description: "process \(count) spawned")
+            let timeout = expectation(description: "timeout \(count) armed")
+            lifecycle.expectProcess(count, process)
+            lifecycle.expectSchedule(after: 90, count: count, timeout)
+            await fulfillment(of: [process, timeout], timeout: 2)
+        }
         sidecar.start()
-        await fulfillment(of: [firstProcess], timeout: 2)
+        await spawned(1)
 
         for (attempt, delay) in [1.0, 2.0, 4.0].enumerated() {
             let armed = expectation(description: "restart \(attempt + 1) armed")
             lifecycle.expectSchedule(after: delay, count: 1, armed)
             lifecycle.process(at: attempt).emitTermination(code: 3)
             await fulfillment(of: [armed], timeout: 2)
-            let next = expectation(description: "process \(attempt + 2) spawned")
-            lifecycle.expectProcess(attempt + 2, next)
             XCTAssertTrue(lifecycle.fireIfScheduled(after: delay, occurrence: 0))
-            await fulfillment(of: [next], timeout: 2)
+            await spawned(attempt + 2)
         }
         lifecycle.process(at: 3).emitTermination(code: 3)
         lifecycle.syncManagerQueue()
