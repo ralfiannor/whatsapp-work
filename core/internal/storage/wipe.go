@@ -46,7 +46,8 @@ func (s *Store) Wipe(ctx context.Context) (err error) {
 	// With foreign keys on, SQLite deletes row by row (about 4 s per 100,000
 	// messages); off, it drops a table's pages at once. Every table goes, so
 	// there is no reference left to check.
-	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+	// Not cancellable: ended halfway it may be off without the check below.
+	if _, err := conn.ExecContext(context.WithoutCancel(ctx), `PRAGMA foreign_keys = OFF`); err != nil {
 		return fmt.Errorf("storage: wipe: %w", err)
 	}
 	defer func() {

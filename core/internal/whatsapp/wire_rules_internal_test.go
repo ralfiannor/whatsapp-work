@@ -213,4 +213,15 @@ func TestLogoutRemovesSentTextFromDisk(t *testing.T) {
 	if n := onDisk(dir); n != 0 {
 		t.Errorf("after the next start the text is still %d times on the disk", n)
 	}
+
+	dir = t.TempDir()
+	c = linked(dir)
+	if err := c.device().Delete(ctx); err != nil { // as whatsmeow does when the phone unlinks us
+		t.Fatal(err)
+	}
+	c.forgetDevice()
+	c.renewDevice()
+	if n := onDisk(dir); n != 0 {
+		t.Errorf("when linking again the text is still %d times on the disk", n)
+	}
 }

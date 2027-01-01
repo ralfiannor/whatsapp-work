@@ -271,6 +271,9 @@ func (c *Client) renewDevice() {
 	}
 	old.RemoveEventHandlers()
 	go old.Disconnect() // may wait for a dial in progress
+	if err := clearSessionLog(context.Background(), c.sessDB); err != nil {
+		c.log.Warn("whatsapp: session log", "err", err)
+	}
 	c.useDevice(c.container.NewDevice())
 	c.mu.Lock()
 	c.deviceGone = false
