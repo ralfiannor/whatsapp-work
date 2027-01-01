@@ -93,8 +93,8 @@ final class AppState: ObservableObject {
     var mentionTargetStore: [String: [String: String]] = [:]
     private var mentionGenerations = ChatMentionGenerationStore()
     @Published var contactNames: [String: String] = [:]
-    @Published var mediaImages: [Int64: NSImage] = [:]
-    @Published var mediaBusy: Set<Int64> = []
+    /// Not @Published: media bubbles observe it directly (see the type).
+    let mediaPreviews = MediaPreviewStore()
     @Published private var replyStore = ChatReplyStore()
     @Published var searchOpen = false
     @Published var shortcutsOpen = false
@@ -1401,9 +1401,7 @@ final class AppState: ObservableObject {
         selectedChat = nil
         notesOpen = false
         lastOpenedChat = nil
-        mediaImages = [:]
-        mediaImageBytes = [:]
-        mediaBusy = []
+        mediaPreviews.reset()
         chatMembers = [:]
         chatMembersFetchedAt = [:]
         contactNames = [:]
@@ -1415,7 +1413,6 @@ final class AppState: ObservableObject {
         previewImage = nil
         failedPages = []
         failedMembers = []
-        missingLocalMedia = []
         toastAction = nil // an Undo of the account that is gone
         pendingAttachments = []
         mentionTargets = [:]
@@ -1867,8 +1864,7 @@ final class AppState: ObservableObject {
 
     private func switchOpenedChat(to chat: String) {
         if lastOpenedChat != chat {
-            mediaImages.removeAll(keepingCapacity: false) // bound decoded-image RAM per chat
-            mediaImageBytes.removeAll()
+            mediaPreviews.removeAllImages()
             // Drafts and mention targets swap per chat (returning restores).
             if let prev = lastOpenedChat {
                 mentionTargetStore[prev] = mentionTargets
@@ -2724,9 +2720,8 @@ final class AppState: ObservableObject {
     /// ≤220×200 pt, so 480 px covers 2× retina; full pixels never enter
     /// memory (R6 budget discipline).
     func ensureMedia(_ message: Message) async {
-        guard !mediaBusy.contains(message.id), message.media != nil else { return }
-        mediaBusy.insert(message.id)
-        defer { mediaBusy.remove(message.id) }
+        guard message.media != nil, mediaPreviews.beginLoad(message.id) else { return }
+        defer { mediaPreviews.endLoad(message.id) }
         guard let captured = runtimeClient else { return }
 
         guard let client = apiClient,
@@ -2744,8 +2739,7 @@ final class AppState: ObservableObject {
             // A logout/restart mid-download must not write this session's
             // image bytes into the replacement session's caches.
             guard isCurrentRefreshClient(captured) else { return }
-            storeMediaImage(decoded, for: message.id)
-            if missingLocalMedia.contains(message.id) { missingLocalMedia.remove(message.id) }
+            mediaPreviews.store(decoded, for: message.id)
         }
     }
 
@@ -2755,8 +2749,8 @@ final class AppState: ObservableObject {
     /// gives up its turn — opening a photo-heavy chat must not decode a
     /// screenful of images at once.
     func showLocalPreview(_ message: Message) async {
-        guard message.media?.state == "downloaded", mediaImages[message.id] == nil,
-              !missingLocalMedia.contains(message.id) else { return }
+        guard message.media?.state == "downloaded", mediaPreviews.images[message.id] == nil,
+              !mediaPreviews.missing.contains(message.id) else { return }
         let previous = localPreviewTail
         let load = Task { [weak self] in
             await previous?.value
@@ -2768,12 +2762,11 @@ final class AppState: ObservableObject {
     }
 
     private var localPreviewTail: Task<Void, Never>?
-    /// "downloaded" rows whose file turned out to be gone.
-    @Published private(set) var missingLocalMedia: Set<Int64> = []
 
     private func loadLocalPreview(_ message: Message) async {
         guard let client = apiClient, let captured = runtimeClient, selectedChat == message.chat_jid,
-              mediaImages[message.id] == nil, !mediaBusy.contains(message.id) else { return }
+              mediaPreviews.images[message.id] == nil,
+              !mediaPreviews.loading.contains(message.id) else { return }
         let data = (try? await client.mediaData(rowID: message.id))?.0
         guard !Task.isCancelled, isCurrentRefreshClient(captured), selectedChat == message.chat_jid else { return }
         var decoded: DecodedImage?
@@ -2784,16 +2777,10 @@ final class AppState: ObservableObject {
             guard isCurrentRefreshClient(captured), selectedChat == message.chat_jid else { return }
         }
         if let decoded {
-            storeMediaImage(decoded, for: message.id)
+            mediaPreviews.store(decoded, for: message.id)
         } else {
-            missingLocalMedia.insert(message.id)
+            mediaPreviews.markMissing(message.id)
         }
-    }
-
-    private func storeMediaImage(_ decoded: DecodedImage, for rowID: Int64) {
-        mediaImages[rowID] = decoded.image
-        mediaImageBytes[rowID] = decoded.bytes
-        trimMediaImages(maxBytes: Self.mediaCacheByteBudget, keeping: rowID)
     }
 
     /// The media file of a message, fetched from WhatsApp first when this Mac
@@ -2827,7 +2814,7 @@ final class AppState: ObservableObject {
         guard let captured = runtimeClient else { return }
         previewGeneration &+= 1
         let generation = previewGeneration
-        let instant = mediaImages[message.id]
+        let instant = mediaPreviews.images[message.id]
         if let instant {
             previewImage = (instant, message) // instant, upgraded below
         }
@@ -2847,13 +2834,12 @@ final class AppState: ObservableObject {
     /// to ~/Downloads), write, reveal in Finder. Shared by the non-image
     /// bubble action and the image-preview Save button.
     func saveMediaToDisk(_ message: Message) async {
-        guard let media = message.media, !mediaBusy.contains(message.id) else { return }
-        mediaBusy.insert(message.id)
+        guard let media = message.media, mediaPreviews.beginLoad(message.id) else { return }
         var data: Data?
         if let client = apiClient, let captured = runtimeClient {
             data = await mediaBytes(of: message, client: client, captured: captured)
         }
-        mediaBusy.remove(message.id)
+        mediaPreviews.endLoad(message.id)
         guard let data else {
             toast = "Couldn't download the file. It may no longer be on WhatsApp's servers."
             return
@@ -2906,25 +2892,6 @@ final class AppState: ObservableObject {
         guard let window = NSApp.keyWindow ?? NSApp.windows.first,
               await panel.beginSheetModal(for: window) == .OK else { return nil }
         return panel.url
-    }
-
-    /// Decoded-image RAM budget: ~48 MB of bitmaps, evicting oldest-media
-    /// entries (rowids grow with recency) first. A count-only cap let 240
-    /// × 720 px bitmaps accumulate to hundreds of MB.
-    private static let mediaCacheByteBudget = 48 << 20
-    private var mediaImageBytes: [Int64: Int] = [:]
-
-    /// `keeping`: the image that was just loaded. In old history its rowid is
-    /// the lowest, and evicting it right away made tapping it do nothing.
-    private func trimMediaImages(maxBytes: Int, keeping loaded: Int64) {
-        var total = mediaImageBytes.values.reduce(0, +)
-        guard total > maxBytes else { return }
-        for id in mediaImageBytes.keys.sorted(by: <) where id != loaded {
-            guard total > maxBytes else { break }
-            total -= mediaImageBytes[id] ?? 0
-            mediaImages.removeValue(forKey: id)
-            mediaImageBytes.removeValue(forKey: id)
-        }
     }
 
     /// Sendable box: a decoded image crossing from the detached decode task

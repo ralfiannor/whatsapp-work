@@ -137,6 +137,9 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
   chat's name for the first message of a new chat, and open the right chat
   when clicked. An open chat notifies while the app is in the background.
   Logging out removes the notifications of that account.
+- Images and stickers appear in the chat as soon as they are loaded. Since
+  0.3.2 the message kept showing its load button until something else
+  updated it. Contact renames reach the open chat the same way.
 - Media whose cached file was deleted is downloaded again.
 - A core that keeps crashing right after startup backs off instead of
   restarting every second, and bad flags no longer exit with the code for

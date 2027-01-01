@@ -84,8 +84,8 @@ struct TranscriptView: View {
         .onChange(of: messages.count) { _, _ in recomputeNickColumn() }
         .onChange(of: state.contactNames) { _, _ in
             // Names landed after connect: nick text changes (and may get
-            // longer than the JID-sized column) — recompute width. This also
-            // re-evaluates row bodies, picking up the new labels/colors.
+            // longer than the JID-sized column) — recompute width. Rows pick
+            // up the new labels through MessageList's namesVersion.
             recomputeNickColumn()
         }
     }
@@ -99,7 +99,9 @@ struct TranscriptView: View {
                             unreadBoundary: state.unreadBoundaries[chatJID],
                             fontSize: fontSize, rowPadding: rowPadding,
                             pageRenderVersion: state.selectedMessagePageRenderVersion,
-                            anchorRequest: state.anchorRequest)
+                            anchorRequest: state.anchorRequest,
+                            namesVersion: state.contactNamesVersion, ownJID: state.ownJID,
+                            ownReactors: state.ownReactorJIDs(in: chatJID))
                     .overlay(alignment: .bottom) { ToastView() }
                 Divider()
                 ComposerBar(chatJID: chatJID, fontSize: fontSize)
@@ -286,6 +288,13 @@ private struct MessageList: View, Equatable {
     var rowPadding: CGFloat
     var pageRenderVersion: UInt64
     var anchorRequest: UInt64
+    // Row labels (nick, colors, quotes, mentions) come from these. The List
+    // rebuilds rows only when a stored value here changes, so a rename that
+    // keeps the nick column width would otherwise never reach the rows.
+    var namesVersion: Int
+    var ownJID: String?
+    /// Arrives with the member list, after the rows: marks own reactions.
+    var ownReactors: Set<String>
 
     @EnvironmentObject private var state: AppState
     @State private var loadingOlder = false
@@ -312,6 +321,8 @@ private struct MessageList: View, Equatable {
             && lhs.fontSize == rhs.fontSize && lhs.rowPadding == rhs.rowPadding
             && lhs.pageRenderVersion == rhs.pageRenderVersion
             && lhs.anchorRequest == rhs.anchorRequest
+            && lhs.namesVersion == rhs.namesVersion && lhs.ownJID == rhs.ownJID
+            && lhs.ownReactors == rhs.ownReactors
     }
 
     /// "HH:mm" — seconds carried no scanning value and cost column width.
@@ -353,10 +364,7 @@ private struct MessageList: View, Equatable {
                             MessageBubble(message: m, highlighted: m.id == flashID,
                                           timeColumn: timeColumnWidth, nickColumn: nickColumn,
                                           fontSize: fontSize, rowPadding: rowPadding,
-                                          labels: MessageBubble.Labels(m, from: state),
-                                          image: state.mediaImages[m.id],
-                                          mediaBusy: state.mediaBusy.contains(m.id),
-                                          mediaMissing: state.missingLocalMedia.contains(m.id),
+                                          labels: MessageBubble.Labels(m, from: state, ownReactors: ownReactors),
                                           actions: state,
                                           onJumpQuote: { id in jumpToMessage(id, proxy: proxy) })
                                 .equatable()
@@ -1406,7 +1414,7 @@ struct MessageBubble: View, Equatable {
         /// Bumps when contact names reload: re-renders mention labels.
         var namesVersion: Int
 
-        @MainActor init(_ m: Message, from state: AppState) {
+        @MainActor init(_ m: Message, from state: AppState, ownReactors: Set<String>) {
             nick = state.ircNick(for: m)
             nickColorKey = m.from_me ? "" : state.nickColorKey(for: m.sender_jid)
             if let quoted = m.quoted_text, !quoted.isEmpty {
@@ -1416,7 +1424,7 @@ struct MessageBubble: View, Equatable {
                 quote = nil
                 replyAuthor = ""
             }
-            reactions = ReactionChip.chips(for: m, in: state)
+            reactions = ReactionChip.chips(for: m, own: ownReactors, in: state)
             ownUserPart = state.ownJID.map { String($0.prefix(while: { $0 != "@" })) } ?? ""
             namesVersion = state.contactNamesVersion
         }
@@ -1429,11 +1437,6 @@ struct MessageBubble: View, Equatable {
     var fontSize: Double = 12.5
     var rowPadding: CGFloat = 0.5
     let labels: Labels
-    /// Decoded preview for visual media (nil until loaded).
-    var image: NSImage?
-    var mediaBusy = false
-    /// The file behind a "downloaded" row is gone again.
-    var mediaMissing = false
     /// Action target only: never read while rendering.
     let actions: AppState
     var onJumpQuote: (String) -> Void = { _ in }
@@ -1443,8 +1446,7 @@ struct MessageBubble: View, Equatable {
         lhs.message == rhs.message && lhs.highlighted == rhs.highlighted
             && lhs.timeColumn == rhs.timeColumn && lhs.nickColumn == rhs.nickColumn
             && lhs.fontSize == rhs.fontSize && lhs.rowPadding == rhs.rowPadding
-            && lhs.labels == rhs.labels && lhs.image === rhs.image
-            && lhs.mediaBusy == rhs.mediaBusy && lhs.mediaMissing == rhs.mediaMissing
+            && lhs.labels == rhs.labels
     }
 
     /// weechat-style table row: fixed right-aligned time column, fixed
@@ -1574,8 +1576,8 @@ struct MessageBubble: View, Equatable {
     @ViewBuilder
     private var mediaAttachment: some View {
         if let media = message.media, !message.revoked {
-            MediaBubble(message: message, media: media, image: image, busy: mediaBusy,
-                        missing: mediaMissing, fontSize: fontSize, actions: actions)
+            MediaBubble(message: message, media: media, previews: actions.mediaPreviews,
+                        fontSize: fontSize, actions: actions)
                 .padding(.leading, 4)
                 .padding(.vertical, 2)
         }
@@ -1716,9 +1718,8 @@ struct ReactionChip: Equatable {
     /// "You, Ann Lee"
     let names: String
 
-    @MainActor static func chips(for message: Message, in state: AppState) -> [ReactionChip] {
+    @MainActor static func chips(for message: Message, own: Set<String>, in state: AppState) -> [ReactionChip] {
         guard let reactions = message.reactions, !reactions.isEmpty else { return [] }
-        let own = state.ownReactorJIDs(in: message.chat_jid)
         return Dictionary(grouping: reactions, by: \.emoji)
             .map { emoji, given in
                 let mine = given.contains { own.contains($0.reactor_jid) }
@@ -1751,16 +1752,15 @@ private struct ReactionChipView: View {
     }
 }
 
-/// Rendered inside MessageBubble's Equatable gate: the decoded image and the
-/// busy flag arrive as values, AppState only as an action target.
+/// Observes the preview store, not AppState: the List never rebuilds this row
+/// for a decode or a load starting (only for a Message change), and AppState
+/// traffic must not re-render it. AppState is an action target only.
 struct MediaBubble: View {
     static let pictureBox = CGSize(width: 220, height: 200)
 
     let message: Message
     let media: MessageMedia
-    let image: NSImage?
-    let busy: Bool
-    let missing: Bool
+    @ObservedObject var previews: MediaPreviewStore
     let fontSize: Double
     let actions: AppState
 
@@ -1773,6 +1773,11 @@ struct MediaBubble: View {
                                     height: declared ? media.height : image.map { Int($0.size.height) },
                                     in: Self.pictureBox)
     }
+
+    private var image: NSImage? { previews.images[message.id] }
+    private var busy: Bool { previews.loading.contains(message.id) }
+    /// The file behind a "downloaded" row is gone again.
+    private var missing: Bool { previews.missing.contains(message.id) }
 
     var body: some View {
         if isPicture, let image {

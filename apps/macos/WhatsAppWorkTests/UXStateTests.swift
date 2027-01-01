@@ -1,0 +1,203 @@
+import AppKit
+import XCTest
+@testable import WhatsAppWork
+
+/// The state behind the UI: undo, failed transcripts, moving through the chat
+/// list, and the preview cache.
+final class UXStateTests: XCTestCase {
+    private static let chat = "254700000001@s.whatsapp.net"
+    private static let conversation = InboxConversation(
+        chat_jid: chat, chat_name: "Sample AC Service", kind: "direct", is_work: false, is_starred: false,
+        last_message_id: "m1", last_rowid: 1, last_sender_jid: chat, last_text: "Hello", last_kind: "text",
+        last_timestamp: 1_700_000_000, has_mention: false, count: 2)
+
+    @MainActor
+    private func makeState() throws -> AppState {
+        RecordingURLProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RecordingURLProtocol.self]
+        let api = APIClient(base: try XCTUnwrap(URL(string: "http://127.0.0.1:43125")),
+                            token: "ux-test", sessionConfiguration: configuration)
+        return AppState(runtimeClient: AppRuntimeClient(api: api))
+    }
+
+    @MainActor
+    func testDoneOffersAnUndoThatReopensOnlyWhatItCompleted() async throws {
+        let state = try makeState()
+        let before = Int64(Date().timeIntervalSince1970)
+
+        let done = await state.markConversationDone(Self.conversation)
+
+        XCTAssertTrue(done)
+        XCTAssertEqual(state.toast?.contains("Sample AC Service"), true)
+        let undo = try XCTUnwrap(state.toastAction)
+        undo.perform()
+        XCTAssertNil(state.toast, "the undo button closes its own message")
+
+        let body = try await waitForRequest("/chats/\(Self.chat)/done", number: 2)
+        XCTAssertEqual(body["done"] as? Bool, false)
+        XCTAssertGreaterThanOrEqual((body["since"] as? NSNumber)?.int64Value ?? 0, before)
+    }
+
+    @MainActor
+    func testSnoozeUndoWakesTheConversation() async throws {
+        let state = try makeState()
+
+        let snoozed = await state.snoozeConversation(Self.conversation, until: 4_000_000_000)
+        XCTAssertTrue(snoozed)
+        try XCTUnwrap(state.toastAction).perform()
+
+        let body = try await waitForRequest("/chats/\(Self.chat)/snooze", number: 2)
+        XCTAssertEqual((body["until"] as? NSNumber)?.int64Value, 0)
+    }
+
+    @MainActor
+    func testAPlainToastHasNoUndo() async throws {
+        let state = try makeState()
+        _ = await state.markConversationDone(Self.conversation)
+        XCTAssertNotNil(state.toastAction)
+        state.toast = "Something else"
+        XCTAssertNil(state.toastAction, "a later message must not undo an earlier action")
+    }
+
+    @MainActor
+    func testFailedActionSaysWhyWithoutACode() async throws {
+        let state = try makeState()
+        RecordingURLProtocol.failure = #"{"error":{"code":"bad_request","message":"the chat is gone"}}"#
+
+        let done = await state.markConversationDone(Self.conversation)
+
+        XCTAssertFalse(done)
+        XCTAssertNil(state.toastAction)
+        let toast = try XCTUnwrap(state.toast)
+        XCTAssertTrue(toast.contains("the chat is gone"), toast)
+        XCTAssertFalse(toast.contains("bad_request"), toast)
+    }
+
+    @MainActor
+    func testFailedTranscriptIsMarkedAndRetryClearsIt() async throws {
+        let state = try makeState()
+        state.selectedChat = Self.chat
+        RecordingURLProtocol.failure = #"{"error":{"code":"internal","message":"no"}}"#
+        await state.loadSelectedChat(Self.chat)
+        XCTAssertTrue(state.failedPages.contains(Self.chat))
+
+        RecordingURLProtocol.failure = nil
+        await state.retryTranscript(Self.chat)
+        XCTAssertFalse(state.failedPages.contains(Self.chat))
+        XCTAssertNotNil(state.messagesByChat[Self.chat], "an empty chat is loaded, not loading")
+    }
+
+    @MainActor
+    func testMovingThroughTheChatListStopsAtItsEnds() throws {
+        let state = try makeState()
+        state.chats = (1...3).map {
+            Chat(jid: "25470000000\($0)@s.whatsapp.net", kind: "direct", display_name: "Chat \($0)",
+                 unread_count: 0, mentioned_unread: 0, is_pinned: false, is_muted: false)
+        }
+        _ = state.selectAdjacentChat(1)
+        XCTAssertEqual(state.selectedChat, state.chats[0].jid)
+        _ = state.selectAdjacentChat(1)
+        _ = state.selectAdjacentChat(1)
+        _ = state.selectAdjacentChat(1)
+        XCTAssertEqual(state.selectedChat, state.chats[2].jid)
+        _ = state.selectAdjacentChat(-1)
+        XCTAssertEqual(state.selectedChat, state.chats[1].jid)
+    }
+
+    @MainActor
+    func testPreviewCacheEvictsTheOldestLoad() {
+        let store = MediaPreviewStore()
+        let third = AppState.DecodedImage(image: NSImage(size: .zero), bytes: MediaPreviewStore.byteBudget / 3)
+        // Newer messages were on screen first, then the reader scrolled up
+        // to two old photos.
+        for id in [Int64(900), 901, 902] { store.store(third, for: id) }
+        store.store(third, for: 10)
+        store.store(third, for: 11)
+        XCTAssertEqual(Set(store.images.keys), [902, 10, 11],
+                       "the two on screen stay: evicting by age of the message made them replace each other")
+    }
+
+    @MainActor
+    func testAnImageLargerThanTheBudgetStillShows() {
+        let store = MediaPreviewStore()
+        store.markMissing(1)
+        store.store(.init(image: NSImage(size: .zero), bytes: MediaPreviewStore.byteBudget * 2), for: 1)
+        XCTAssertNotNil(store.images[1])
+        XCTAssertFalse(store.missing.contains(1))
+    }
+
+    /// The body of the `number`-th request to `path`; undo runs in its own task.
+    private func waitForRequest(_ path: String, number: Int) async throws -> [String: Any] {
+        for _ in 0..<200 {
+            let bodies = RecordingURLProtocol.bodies(of: path)
+            if bodies.count >= number {
+                return try XCTUnwrap(JSONSerialization.jsonObject(with: bodies[number - 1]) as? [String: Any])
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("request \(number) to \(path) never came")
+        return [:]
+    }
+}
+
+/// Answers every route of a healthy, empty core and keeps what was sent.
+private final class RecordingURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var sent: [(path: String, body: Data)] = []
+    nonisolated(unsafe) private static var failureBody: String?
+
+    /// JSON answered with HTTP 400 to every request (nil: succeed).
+    static var failure: String? {
+        get { lock.withLock { failureBody } }
+        set { lock.withLock { failureBody = newValue } }
+    }
+
+    static func reset() {
+        lock.withLock {
+            sent = []
+            failureBody = nil
+        }
+    }
+
+    static func bodies(of path: String) -> [Data] {
+        lock.withLock { sent.filter { $0.path == path }.map(\.body) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
+        Self.lock.withLock { Self.sent.append((url.path, body)) }
+        let failure = Self.failure
+        let answer: String
+        switch url.path {
+        case _ where failure != nil: answer = failure ?? ""
+        case "/inbox": answer = #"{"counts":{"mentions":0,"direct_messages":0,"work_groups":0,"total":0}}"#
+        case let path where path.hasSuffix("/messages"): answer = #"{"messages":[]}"#
+        default: answer = "{}"
+        }
+        guard let response = HTTPURLResponse(url: url, statusCode: failure == nil ? 200 : 400,
+                                             httpVersion: "HTTP/1.1",
+                                             headerFields: ["Content-Type": "application/json"]) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(answer.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    private static func read(_ stream: InputStream) -> Data {
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { return data }
+            data.append(buffer, count: count)
+        }
+    }
+}
