@@ -7,6 +7,8 @@ import CoreServices
 struct WhatsAppWorkApp: App {
     @StateObject private var state = AppState()
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @AppStorage(TranscriptTextSize.key) private var textSize = TranscriptTextSize.standard
+    @AppStorage("showMemberPanel") private var showMemberPanel = true
     private let responderActions = ResponderActionDispatcher()
 
     init() {
@@ -55,16 +57,43 @@ struct WhatsAppWorkApp: App {
                 Button("Select All") { responderActions.perform(.selectAll) }
                     .keyboardShortcut("a", modifiers: .command)
             }
-            CommandGroup(after: .newItem) {
-                Button("Refresh Chats") { Task { await state.refreshChats() } }
-                    .keyboardShortcut("r", modifiers: .command)
-                Button("Search") { state.searchOpen = true }
-                    .keyboardShortcut("k", modifiers: .command)
+            // Replacing, not adding: the system's New Window opened a second
+            // window on the same selection, draft and sheets.
+            CommandGroup(replacing: .newItem) {
+                Button("New Chat…") { state.searchOpen = true }
+                    .keyboardShortcut("n", modifiers: .command)
                 Button("New Note") {
                     state.openNotes()
                     state.notes.create()
                 }
                     .keyboardShortcut("n", modifiers: [.command, .option])
+                Divider()
+                Button("Refresh Chats") { Task { await state.refreshChats() } }
+                    .keyboardShortcut("r", modifiers: .command)
+            }
+            CommandGroup(after: .pasteboard) {
+                Divider()
+                Button("Search…") { state.searchOpen = true }
+                    .keyboardShortcut("k", modifiers: .command)
+                // The key everybody tries first.
+                Button("Find…") { state.searchOpen = true }
+                    .keyboardShortcut("f", modifiers: .command)
+            }
+            CommandGroup(before: .toolbar) {
+                Button("Bigger Text") { textSize = TranscriptTextSize.bigger(textSize) }
+                    .keyboardShortcut("+", modifiers: .command)
+                    .disabled(textSize >= TranscriptTextSize.range.upperBound)
+                Button("Smaller Text") { textSize = TranscriptTextSize.smaller(textSize) }
+                    .keyboardShortcut("-", modifiers: .command)
+                    .disabled(textSize <= TranscriptTextSize.range.lowerBound)
+                Button("Default Text Size") { textSize = TranscriptTextSize.standard }
+                    .keyboardShortcut("0", modifiers: .command)
+                Divider()
+                Button(showMemberPanel ? "Hide Group Members" : "Show Group Members") {
+                    showMemberPanel.toggle()
+                }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+                Divider()
             }
             CommandMenu("Go") {
                 Button("All Chats") { Task { await state.applyFilter("all") } }
@@ -77,8 +106,20 @@ struct WhatsAppWorkApp: App {
                     .keyboardShortcut("4", modifiers: .command)
                 Button("Notes") { state.openNotes() }
                     .keyboardShortcut("5", modifiers: .command)
+                Divider()
                 Button("Next Unread") { Task { await state.jumpNextUnread() } }
                     .keyboardShortcut("j", modifiers: .command)
+                Button("Next Chat") { state.selectAdjacentChat(1) }
+                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                Button("Previous Chat") { state.selectAdjacentChat(-1) }
+                    .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+            }
+            CommandMenu("Chat") {
+                if let jid = state.selectedChat, let chat = state.chatRecord(jid) {
+                    ChatMenuItems(chat: chat, actions: state, identifiers: true)
+                } else {
+                    Text("No chat selected")
+                }
             }
             CommandMenu("Account") {
                 Button(state.focusMode ? "Disable Focus Mode" : "Enable Focus Mode") {
@@ -86,22 +127,39 @@ struct WhatsAppWorkApp: App {
                 }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 Divider()
-                Button("Set as wa.me Link Handler") {
-                    // Claim the whatsapp:// scheme so "Continue to Chat"
-                    // (wa.me) links open here — needed when the official
-                    // Desktop client is also installed.
-                    let bid = (Bundle.main.bundleIdentifier ?? "dev.whatsappwork.WhatsAppWork") as CFString
-                    LSSetDefaultHandlerForURLScheme("whatsapp" as CFString, bid)
-                    LSSetDefaultHandlerForURLScheme("whatsappwork" as CFString, bid)
+                Button("Open wa.me Links in This App") {
+                    LinkHandler.claim()
                     state.toast = "wa.me links now open in WhatsApp Work"
                 }
                 Divider()
                 Button("Log Out (wipes local data)…") { state.confirmingLogout = true }
             }
+            CommandGroup(replacing: .help) {
+                Button("Keyboard Shortcuts") { state.shortcutsOpen = true }
+                    .keyboardShortcut("/", modifiers: .command)
+                Divider()
+                Link("WhatsApp Work on GitHub", destination: ProjectLinks.home)
+                Link("Report a Problem…", destination: ProjectLinks.issues)
+            }
         }
         Settings {
-            SettingsView()
+            SettingsView(updater: state.updater).environmentObject(state)
         }
+    }
+}
+
+enum ProjectLinks {
+    static let home = URL(string: "https://github.com/ralfiannor/whatsapp-work")!
+    static let issues = URL(string: "https://github.com/ralfiannor/whatsapp-work/issues")!
+}
+
+/// Claims the whatsapp:// scheme so "Continue to Chat" (wa.me) links open
+/// here — needed when the official Desktop client is also installed.
+enum LinkHandler {
+    static func claim() {
+        let bundle = (Bundle.main.bundleIdentifier ?? "dev.whatsappwork.WhatsAppWork") as CFString
+        LSSetDefaultHandlerForURLScheme("whatsapp" as CFString, bundle)
+        LSSetDefaultHandlerForURLScheme("whatsappwork" as CFString, bundle)
     }
 }
 
@@ -114,6 +172,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     override init() {
         super.init()
         UNUserNotificationCenter.current().delegate = self
+    }
+
+    /// The app is a dark terminal whatever the system theme. Forcing only
+    /// SwiftUI's colorScheme left sheets, alerts, menus and Settings light on
+    /// a light-mode Mac: a white search panel over a black window.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.appearance = NSAppearance(named: .darkAqua)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -200,9 +265,7 @@ struct RootView: View {
     @EnvironmentObject var state: AppState
 
     var body: some View {
-        // v1 is a dark-first IRC terminal: force dark APP-WIDE. The old
-        // per-transcript override left a light sidebar glued to a black
-        // transcript under the system light theme.
+        // Dark app-wide; AppDelegate forces the same on sheets and panels.
         Group {
             switch state.screen {
             case .login: LoginView()
@@ -211,9 +274,16 @@ struct RootView: View {
         }
         .environment(\.colorScheme, .dark)
         .background(Color(white: 0.07))
-        .overlay(alignment: .top) { ConnectionBanner(sidecar: state.sidecar) }
-        .overlay(alignment: .bottom) { ToastView() }
+        .overlay(alignment: .top) {
+            // The main screen shows its status in the sidebar, where it
+            // covers nothing.
+            if state.screen == .login { ConnectionStatus(sidecar: state.sidecar, style: .capsule) }
+        }
+        .overlay(alignment: .bottom) {
+            if state.screen == .login { ToastView() }
+        }
         .sheet(isPresented: $state.searchOpen) { SearchOverlay() }
+        .sheet(isPresented: $state.shortcutsOpen) { ShortcutsView() }
         .alert("Log out and wipe local data?", isPresented: $state.confirmingLogout) {
             Button("Log Out", role: .destructive) { Task { await state.logout() } }
             Button("Cancel", role: .cancel) {}
@@ -231,26 +301,41 @@ struct RootView: View {
     }
 }
 
-/// Bottom-center transient toast. Fixed-height slot (overlay, zero layout
-/// impact); errors were previously written to state and shown nowhere.
+/// Bottom-center transient toast. An overlay, so it never moves the layout,
+/// placed by each screen above its own input: over the composer it hid the
+/// text being typed. Only its button takes clicks.
 struct ToastView: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
+        ZStack {
             if let toast = state.toast {
-                Text(toast)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .lineLimit(2)
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(Capsule().fill(.regularMaterial)
-                        .overlay(Capsule().strokeBorder(.quaternary)))
-                    .foregroundStyle(.primary)
-                    .padding(.bottom, 14)
-                    .transition(.opacity)
-                    .accessibilityLabel("Notification: \(toast)")
+                HStack(spacing: 10) {
+                    Text(toast)
+                        .font(.system(size: 12, design: .monospaced))
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .allowsHitTesting(false)
+                        .accessibilityLabel("Notification: \(toast)")
+                    if let action = state.toastAction {
+                        Button(action.title, action: action.perform)
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 10).fill(.regularMaterial)
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
+                    .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+                    .allowsHitTesting(false))
+                .frame(maxWidth: 460)
+                .padding(.horizontal, 16).padding(.bottom, 12)
+                .transition(.opacity)
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: state.toast)
         // A toast appearing elsewhere on screen is invisible to VoiceOver
         // unless announced; errors must not be sight-only.
         .onChange(of: state.toast) { _, toast in
@@ -260,63 +345,88 @@ struct ToastView: View {
     }
 }
 
-/// Top-center status capsule. Core (sidecar) trouble outranks connection
-/// state: a core that failed to start used to leave only an endless
-/// "Connecting…" spinner with no reason and no way out but quitting.
-struct ConnectionBanner: View {
+/// Core and connection trouble, in words, with a way out. Core (sidecar)
+/// trouble outranks connection state: a core that failed to start used to
+/// leave only an endless "Connecting…" spinner with no reason.
+struct ConnectionStatus: View {
+    enum Style { case capsule, bar }
+
     @EnvironmentObject var state: AppState
     @ObservedObject var sidecar: SidecarManager
+    let style: Style
+
+    private struct Notice {
+        let text: String
+        let color: Color
+        var icon = "exclamationmark.triangle.fill"
+        var busy = false
+        var canRestart = false
+    }
+
+    private var notice: Notice? {
+        switch sidecar.phase {
+        case .failed(let reason):
+            return Notice(text: "The WhatsApp core stopped: \(reason)", color: .red, canRestart: true)
+        case .restarting:
+            return Notice(text: "Restarting the WhatsApp core…", color: .orange, busy: true)
+        default:
+            break
+        }
+        switch state.connectionState {
+        case "connecting", "offline", "logged_out":
+            if let reason = state.connectionNotice { return Notice(text: reason, color: .red) }
+            // The login screen has its own line for these.
+            guard style == .bar, state.connectionState != "logged_out" else { return nil }
+            return Notice(text: "Reconnecting… New messages arrive once WhatsApp is back.",
+                          color: .orange, busy: true)
+        default:
+            return nil
+        }
+    }
 
     var body: some View {
-        Group {
-            switch sidecar.phase {
-            case .failed(let reason):
-                failedBanner(reason)
-            case .restarting:
-                banner("Restarting the WhatsApp core…", color: .orange)
-            default:
-                switch state.connectionState {
-                case "connecting", "offline", "logged_out":
-                    if let notice = state.connectionNotice {
-                        banner(notice, color: .red)
-                    } else if state.connectionState != "logged_out" {
-                        banner("Reconnecting…", color: .orange)
-                    }
-                case "linking":
-                    banner("Waiting for QR scan…", color: .blue)
-                default:
-                    EmptyView()
+        if let notice {
+            switch style {
+            case .capsule:
+                content(notice)
+                    .padding(.vertical, 6).padding(.horizontal, 14)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(.regularMaterial))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(notice.color.opacity(0.5)))
+                    .frame(maxWidth: 520)
+                    .padding(.top, 10)
+            case .bar:
+                VStack(spacing: 0) {
+                    Divider()
+                    content(notice)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(notice.color.opacity(0.12))
                 }
+                .background(.bar)
             }
         }
     }
 
-    private func banner(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.callout)
-            .padding(.vertical, 4).padding(.horizontal, 12)
-            .background(Capsule().fill(.regularMaterial))
-            .foregroundStyle(color)
-            .overlay(Capsule().strokeBorder(color.opacity(0.5)))
-            .padding(.top, 6)
-    }
-
-    private func failedBanner(_ reason: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
-                .accessibilityHidden(true)
-            Text("WhatsApp core stopped: \(reason)")
+    private func content(_ notice: Notice) -> some View {
+        HStack(spacing: 8) {
+            if notice.busy {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: notice.icon)
+                    .foregroundStyle(notice.color)
+                    .accessibilityHidden(true)
+            }
+            Text(notice.text)
                 .font(.callout)
-                .lineLimit(2)
-            Button("Restart") { sidecar.restartNow() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
+            if notice.canRestart {
+                Spacer(minLength: 4)
+                Button("Restart") { sidecar.restartNow() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
         }
-        .padding(.vertical, 5).padding(.horizontal, 12)
-        .background(Capsule().fill(.regularMaterial))
-        .overlay(Capsule().strokeBorder(Color.red.opacity(0.5)))
-        .padding(.top, 6)
         .accessibilityElement(children: .combine)
     }
 }

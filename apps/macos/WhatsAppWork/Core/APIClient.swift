@@ -39,6 +39,10 @@ struct MessageMedia: Codable, Equatable {
     var filename: String?
     var state: String
     var local_path: String?
+    /// Pixel size and length, when the sender declared them.
+    var width: Int?
+    var height: Int?
+    var duration_ms: Int64?
 }
 
 struct Message: Codable, Identifiable, Equatable {
@@ -81,6 +85,8 @@ struct InboxItem: Codable, Identifiable, Equatable {
     let chat_name: String
     let sender_jid: String
     let timestamp: Int64
+    /// Absent from older cores.
+    var kind: String?
     var text: String?
     let has_mention: Bool
     let starred: Bool
@@ -104,6 +110,16 @@ struct InboxConversation: Codable, Identifiable, Equatable {
     let count: Int
 }
 
+/// A conversation a snooze hides right now; `until` is when it comes back.
+struct SnoozedConversation: Codable, Identifiable, Equatable {
+    var id: String { chat_jid }
+    let chat_jid: String
+    let chat_name: String
+    let kind: String
+    let until: Int64
+    let count: Int
+}
+
 struct InboxCounts: Codable, Equatable {
     let total: Int
     let mentions: Int
@@ -117,6 +133,7 @@ struct Inbox: Codable, Equatable {
     var work_groups: [InboxConversation]
     var starred_chats: [Chat]
     var done_recent: [InboxItem]
+    var snoozed: [SnoozedConversation]
     let counts: InboxCounts
 
     // Tolerate JSON nulls for empty sections (older cores emit null slices).
@@ -127,6 +144,7 @@ struct Inbox: Codable, Equatable {
         work_groups = try c.decodeIfPresent([InboxConversation].self, forKey: .work_groups) ?? []
         starred_chats = try c.decodeIfPresent([Chat].self, forKey: .starred_chats) ?? []
         done_recent = try c.decodeIfPresent([InboxItem].self, forKey: .done_recent) ?? []
+        snoozed = try c.decodeIfPresent([SnoozedConversation].self, forKey: .snoozed) ?? []
         counts = try c.decode(InboxCounts.self, forKey: .counts)
     }
 }
@@ -760,6 +778,14 @@ actor APIClient {
         _ = try await request("POST", "chats/\(jid)/done", body: try JSONEncoder().encode(B(done: done)))
     }
 
+    /// Undoes a Done: reopens only what was completed at or after `since`.
+    func reopenChat(jid: String, since: Int64) async throws {
+        struct B: Codable { let done: Bool; let since: Int64 }
+        _ = try await request("POST", "chats/\(jid)/done",
+                              body: try JSONEncoder().encode(B(done: false, since: since)))
+    }
+
+    /// Defers a conversation until an absolute unix timestamp (0 = wake it).
     func setChatSnooze(jid: String, until: Int64) async throws {
         struct B: Codable { let until: Int64 }
         _ = try await request("POST", "chats/\(jid)/snooze", body: try JSONEncoder().encode(B(until: until)))
@@ -831,7 +857,12 @@ actor APIClient {
 enum CoreAPIError: LocalizedError {
     case server(String, String)
     var errorDescription: String? {
-        if case .server(let code, let msg) = self { return "\(code): \(msg)" }
-        return nil
+        // The code is for programs. "http_…" has no wording of its own.
+        switch self {
+        case .server(let code, let message) where code.hasPrefix("http_"):
+            return message.isEmpty ? "the WhatsApp core answered \(code.dropFirst(5))" : message
+        case .server(_, let message):
+            return message
+        }
     }
 }

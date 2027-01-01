@@ -7,13 +7,20 @@ struct SearchOverlay: View {
     @State private var results: SearchResponse?
     @State private var searching = false
     @State private var failed = false
+    /// The query `results` belong to.
+    @State private var answered: String?
     @Environment(\.dismiss) private var dismiss
-    /// Keyboard highlight into the flat results list (↓/↑/Enter).
-    @State private var selection: Int?
+    /// Highlight into the flat results list: ↓/↑ move it, Return opens it.
+    /// The first result has it from the start.
+    @State private var selection = 0
+    @State private var hovered: Int?
     @FocusState private var focused: Bool
 
-    /// Display-order rows: chats, contacts, messages (matches the sections).
+    /// Display-order rows: a new chat, chats, contacts, messages (matches
+    /// the sections).
     enum SearchRow {
+        /// A phone number was typed: digits with the country code.
+        case number(String)
         case chat(Chat)
         case contact(Contact)
         case hit(SearchResponse.Hit)
@@ -21,8 +28,14 @@ struct SearchOverlay: View {
 
     private var flatRows: [SearchRow] {
         guard let res = results else { return [] }
-        return res.chats.map { .chat($0) }
-            + res.contacts.map { .contact($0) }
+        // Somebody with a chat is listed there; twice is noise.
+        let withChat = Set(res.chats.map(\.jid))
+        var rows: [SearchRow] = []
+        if let digits = PhoneQuery.digits(in: query), !withChat.contains(digits + "@s.whatsapp.net") {
+            rows.append(.number(digits))
+        }
+        return rows + res.chats.map { .chat($0) }
+            + res.contacts.filter { !withChat.contains($0.jid) }.map { .contact($0) }
             + res.messages.map { .hit($0) }
     }
 
@@ -38,7 +51,7 @@ struct SearchOverlay: View {
         .onKeyPress(.upArrow) { moveSelection(-1) }
         .onAppear { focused = true }
         .onChange(of: query) { _, q in
-            selection = nil
+            selection = 0
             Task {
                 // Local FTS answers in ~10 ms; 250 ms of debounce only added
                 // perceived lag. Still long enough to swallow fast typing.
@@ -49,16 +62,20 @@ struct SearchOverlay: View {
         }
     }
 
+    private var trimmedQuery: String { query.trimmingCharacters(in: .whitespaces) }
+
     private func moveSelection(_ delta: Int) -> KeyPress.Result {
         let rows = flatRows
         guard !rows.isEmpty else { return .ignored }
-        let next = min(max((selection ?? -1) + delta, 0), rows.count - 1)
-        selection = next
+        selection = min(max(selection + delta, 0), rows.count - 1)
         return .handled
     }
 
     private func open(_ row: SearchRow) {
         switch row {
+        case .number(let digits):
+            guard let link = URL(string: "https://wa.me/\(digits)") else { return }
+            Task { await state.handleWhatsAppLink(link) }
         case .chat(let c):
             Task { await state.jump(toChat: c.jid) }
         case .contact(let c):
@@ -74,16 +91,20 @@ struct SearchOverlay: View {
     private var field: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search messages, chats, contacts…", text: $query)
+            TextField("Search messages, chats and contacts, or type a phone number", text: $query)
                 .textFieldStyle(.plain)
+                .font(.system(size: 15))
                 .focused($focused)
                 .onSubmit {
-                    // Enter opens the highlighted result; empty selection
-                    // just runs the search (Enter-as-search preserved).
-                    if let idx = selection, flatRows.indices.contains(idx) {
-                        open(flatRows[idx])
+                    // Return may come before the results of what was just
+                    // typed: search first, then open the top one.
+                    if answered == trimmedQuery, flatRows.indices.contains(selection) {
+                        open(flatRows[selection])
                     } else {
-                        Task { await search() }
+                        Task {
+                            await search()
+                            if answered == trimmedQuery, let first = flatRows.first { open(first) }
+                        }
                     }
                 }
             if searching { ProgressView().controlSize(.small) }
@@ -107,35 +128,35 @@ struct SearchOverlay: View {
         ScrollViewReader { proxy in
             ScrollView {
                 if failed {
-                    statusLine("Search failed — the local core didn't answer. Try again in a moment.")
-                } else if let res = results {
-                    if isEmpty(res) {
-                        statusLine("No results for “\(query.trimmingCharacters(in: .whitespaces))”")
+                    statusLine("The search failed: the WhatsApp core didn't answer. Try again in a moment.")
+                } else if results != nil {
+                    let rows = flatRows
+                    if rows.isEmpty {
+                        statusLine("No results for “\(trimmedQuery)”")
                     } else {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(flatRows.enumerated()), id: \.offset) { idx, row in
-                                if idx == 0 || sectionName(flatRows[idx - 1]) != sectionName(row) {
+                            ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
+                                if idx == 0 || sectionName(rows[idx - 1]) != sectionName(row) {
                                     header(sectionName(row))
                                 }
                                 rowContent(row)
-                                    .background(selection == idx
-                                                ? Color.accentColor.opacity(0.18)
-                                                : Color.clear)
-                                    .contentShape(Rectangle())
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(rowFill(idx)))
+                                    .onHover { inside in
+                                        if inside { hovered = idx } else if hovered == idx { hovered = nil }
+                                    }
+                                    .accessibilityAddTraits(selection == idx ? .isSelected : [])
                                     .id(idx)
                             }
                         }
                         .padding(8)
                     }
-                } else if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    statusLine("Type to search messages, chats and contacts · ↑↓ to move · ⏎ to open")
+                } else if trimmedQuery.isEmpty {
+                    statusLine("Words, names, or a phone number with its country code.\n"
+                               + "↑ ↓ to move, Return to open, Esc to close.")
                 }
             }
             // ↑/↓ past the visible rows must bring the highlight along.
-            .onChange(of: selection) { _, idx in
-                guard let idx else { return }
-                proxy.scrollTo(idx)
-            }
+            .onChange(of: selection) { _, idx in proxy.scrollTo(idx) }
         }
         // A sheet sizes itself once, from the content it opens with, and a
         // ScrollView has no ideal height — `maxHeight` alone left the results
@@ -156,6 +177,7 @@ struct SearchOverlay: View {
 
     private func sectionName(_ row: SearchRow) -> String {
         switch row {
+        case .number: "New chat"
         case .chat: "Chats"
         case .contact: "Contacts"
         case .hit: "Messages"
@@ -165,14 +187,19 @@ struct SearchOverlay: View {
     @ViewBuilder
     private func rowContent(_ row: SearchRow) -> some View {
         switch row {
+        case .number(let digits):
+            plainRow(text: "Message +\(digits)", subtitle: "Start a chat with this number",
+                     icon: "square.and.pencil") {
+                open(row)
+            }
         case .chat(let c):
-            plainRow(text: c.display_name.isEmpty ? c.jid : c.display_name,
-                     subtitle: nil, icon: "bubble.left.and.bubble.right") {
+            plainRow(text: c.display_name.isEmpty ? state.nameFor(c.jid) : c.display_name,
+                     subtitle: chatSubtitle(c), icon: c.kind == "group" ? "person.2" : "bubble.left") {
                 open(row)
             }
         case .contact(let c):
             plainRow(text: contactName(c),
-                     subtitle: nil, icon: "person") {
+                     subtitle: AppState.prettyJID(c.jid), icon: "person") {
                 open(row)
             }
         case .hit(let hit):
@@ -182,8 +209,15 @@ struct SearchOverlay: View {
         }
     }
 
-    private func isEmpty(_ r: SearchResponse) -> Bool {
-        r.messages.isEmpty && r.chats.isEmpty && r.contacts.isEmpty
+    private func rowFill(_ index: Int) -> Color {
+        if selection == index { return Color.accentColor.opacity(0.28) }
+        return hovered == index ? Color.primary.opacity(0.07) : .clear
+    }
+
+    private func chatSubtitle(_ chat: Chat) -> String? {
+        let preview = state.resolveBareMentionTokens(in: chat.last_preview ?? "")
+        return [DisplayDate.list(chat.last_message_ts ?? 0), preview]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private func header(_ title: String) -> some View {
@@ -191,7 +225,8 @@ struct SearchOverlay: View {
             .font(.caption2.bold())
             .foregroundStyle(.secondary)
             .padding(.horizontal, 8)
-            .padding(.top, 6)
+            .padding(.top, 8).padding(.bottom, 2)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func plainRow(text: String, subtitle: String?, icon: String,
@@ -200,18 +235,14 @@ struct SearchOverlay: View {
     }
 
     private func hitRow(_ hit: SearchResponse.Hit, action: @escaping () -> Void) -> some View {
-        let attributed = (try? AttributedString(markdown: hit.snippet
-            .replacingOccurrences(of: "⟪", with: "**")
-            .replacingOccurrences(of: "⟫", with: "**")))
-            ?? AttributedString(hit.snippet)
-        return row(label: Text(attributed).lineLimit(2),
+        row(label: Text(SearchSnippet.attributed(hit.snippet)).lineLimit(2),
                    subtitle: hitSubtitle(hit), icon: "text.bubble", action: action)
     }
 
     /// "10:36 · Backend Team" — a hit without its when/where is half a result.
     private func hitSubtitle(_ hit: SearchResponse.Hit) -> String {
-        let time = ChatRow.timeString(hit.timestamp)
-        let chat = chatName(hit.chat_jid)
+        let time = DisplayDate.list(hit.timestamp)
+        let chat = state.chatTitle(hit.chat_jid)
         return time.isEmpty ? chat : "\(time) · \(chat)"
     }
 
@@ -236,9 +267,10 @@ struct SearchOverlay: View {
     }
 
     private func search() async {
-        let q = query.trimmingCharacters(in: .whitespaces)
+        let q = trimmedQuery
         guard !q.isEmpty else {
             results = nil
+            answered = ""
             failed = false
             return
         }
@@ -252,8 +284,9 @@ struct SearchOverlay: View {
         }
         // A slower stale response (Enter racing the debounce) must not
         // overwrite results for a newer query.
-        guard query.trimmingCharacters(in: .whitespaces) == q else { return }
+        guard trimmedQuery == q else { return }
         results = res
+        answered = res == nil ? nil : q
         failed = res == nil
     }
 
@@ -261,11 +294,5 @@ struct SearchOverlay: View {
     private func contactName(_ c: Contact) -> String {
         let names = [c.full_name, c.push_name, c.business_name].compactMap { $0 }
         return names.first { !$0.isEmpty } ?? AppState.prettyJID(c.jid)
-    }
-
-    private func chatName(_ jid: String) -> String {
-        let name = (state.chats.first(where: { $0.jid == jid }) ?? state.serverChats[jid])?.display_name ?? ""
-        if !name.isEmpty { return name }
-        return jid.hasSuffix("@g.us") ? "Group" : state.nameFor(jid)
     }
 }

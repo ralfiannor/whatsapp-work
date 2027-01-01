@@ -13,8 +13,17 @@ struct TranscriptView: View {
     /// Transcript typography (persisted): body size + vertical density.
     /// Passed DOWN as plain values so the MessageList Equatable wall sees
     /// changes — @AppStorage inside the wall would bypass `==`.
-    @AppStorage("transcriptFontSize") var fontSize: Double = 12.5
+    @AppStorage(TranscriptTextSize.key) var fontSize: Double = TranscriptTextSize.standard
     @AppStorage("transcriptDensity") var density: String = "compact"
+    /// Direct chats: the contact's profile beside the transcript. Not
+    /// persisted — it is something to look up, not a layout choice.
+    @State private var showsContact = false
+    /// Narrow windows: the same panel in a popover.
+    @State private var showsPanelPopover = false
+
+    /// Below this width a side panel would squeeze the message text into a
+    /// column of a few words.
+    private static let minimumWidthWithPanel: CGFloat = 640
 
     /// Density presets: only spacing metrics — same layout, no architecture
     /// switch (§36). Compact stays the default: this is an IRC client.
@@ -30,46 +39,14 @@ struct TranscriptView: View {
 
     private var messages: [Message] { state.messagesByChat[chatJID] ?? [] }
 
+    private var phase: TranscriptPhase {
+        if state.messagesByChat[chatJID] != nil { return .loaded }
+        return state.failedPages.contains(chatJID) ? .failed : .loading
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                header
-                Divider()
-                MessageList(chatJID: chatJID, messages: messages, nickColumn: nickColWidth,
-                            unreadBoundary: state.unreadBoundaries[chatJID],
-                            fontSize: fontSize, rowPadding: rowPadding,
-                            pageRenderVersion: state.selectedMessagePageRenderVersion,
-                            anchorRequest: state.anchorRequest)
-                Divider()
-                ComposerBar(chatJID: chatJID)
-            }
-            // Files dragged anywhere over the chat stage as attachments
-            // (the composer field routes its own drops the same way).
-            .dropDestination(for: URL.self) { urls, _ in
-                let files = urls.filter(\.isFileURL)
-                guard !files.isEmpty else { return false }
-                state.pendingAttachments = files
-                return true
-            } isTargeted: { dropTargeted = $0 }
-            .overlay {
-                if dropTargeted {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.08)))
-                        .overlay(
-                            Text("Drop files to attach")
-                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(Color.accentColor)
-                        )
-                        .padding(6)
-                        .allowsHitTesting(false)
-                }
-            }
-            if isGroup && showMemberPanel {
-                Divider()
-                MemberPanel(chatJID: chatJID)
-                    .frame(width: 180)
-            }
+        GeometryReader { geometry in
+            layout(hasRoomForPanel: geometry.size.width >= Self.minimumWidthWithPanel)
         }
         // Appearance lives at RootView (app-wide dark); no per-view override.
         .background(Color(white: 0.07))
@@ -98,6 +75,12 @@ struct TranscriptView: View {
             Text("The message will be removed for everyone in this chat.")
         }
         .onAppear { recomputeNickColumn() }
+        .onChange(of: chatJID) { _, _ in
+            showsContact = false
+            showsPanelPopover = false
+            recomputeNickColumn()
+        }
+        .onChange(of: fontSize) { _, _ in recomputeNickColumn() }
         .onChange(of: messages.count) { _, _ in recomputeNickColumn() }
         .onChange(of: state.contactNames) { _, _ in
             // Names landed after connect: nick text changes (and may get
@@ -105,9 +88,67 @@ struct TranscriptView: View {
             // re-evaluates row bodies, picking up the new labels/colors.
             recomputeNickColumn()
         }
-        .onChange(of: state.profileRequest) { _, req in
-            // Nick tap with the panel hidden: open the panel, not nothing.
-            if req != nil { showMemberPanel = true }
+    }
+
+    private func layout(hasRoomForPanel: Bool) -> some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                header(hasRoomForPanel: hasRoomForPanel)
+                Divider()
+                MessageList(chatJID: chatJID, messages: messages, phase: phase, nickColumn: nickColWidth,
+                            unreadBoundary: state.unreadBoundaries[chatJID],
+                            fontSize: fontSize, rowPadding: rowPadding,
+                            pageRenderVersion: state.selectedMessagePageRenderVersion,
+                            anchorRequest: state.anchorRequest)
+                    .overlay(alignment: .bottom) { ToastView() }
+                Divider()
+                ComposerBar(chatJID: chatJID, fontSize: fontSize)
+            }
+            // Files dragged anywhere over the chat stage as attachments
+            // (the composer field routes its own drops the same way).
+            .dropDestination(for: URL.self) { urls, _ in
+                let files = urls.filter(\.isFileURL)
+                guard !files.isEmpty else { return false }
+                state.pendingAttachments = files
+                return true
+            } isTargeted: { dropTargeted = $0 }
+            .overlay {
+                if dropTargeted {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.08)))
+                        .overlay(
+                            Text("Drop files to attach")
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                        )
+                        .padding(6)
+                        .allowsHitTesting(false)
+                }
+            }
+            if hasRoomForPanel && (isGroup ? showMemberPanel : showsContact) {
+                Divider()
+                sidePanel.frame(width: isGroup ? 190 : 230)
+            }
+        }
+        .onChange(of: state.profileRequest) { _, request in
+            // A nick was clicked while its panel is hidden: open the panel.
+            guard request?.chatJID == chatJID else { return }
+            if !hasRoomForPanel {
+                showsPanelPopover = true
+            } else if isGroup {
+                showMemberPanel = true
+            } else {
+                showsContact = true
+            }
+        }
+        .onChange(of: hasRoomForPanel) { _, _ in showsPanelPopover = false }
+    }
+
+    private var sidePanel: some View {
+        SidePanel(chatJID: chatJID) {
+            showsContact = false
+            showsPanelPopover = false
         }
     }
 
@@ -123,10 +164,12 @@ struct TranscriptView: View {
     /// persisted via @AppStorage.
     private var typographyMenu: some View {
         Menu {
-            Button("Bigger Text") { fontSize = min(16, fontSize + 0.5) }
-                .disabled(fontSize >= 16)
-            Button("Smaller Text") { fontSize = max(11, fontSize - 0.5) }
-                .disabled(fontSize <= 11)
+            Button("Bigger Text") { fontSize = TranscriptTextSize.bigger(fontSize) }
+                .disabled(fontSize >= TranscriptTextSize.range.upperBound)
+            Button("Smaller Text") { fontSize = TranscriptTextSize.smaller(fontSize) }
+                .disabled(fontSize <= TranscriptTextSize.range.lowerBound)
+            Button("Default Text Size") { fontSize = TranscriptTextSize.standard }
+                .disabled(fontSize == TranscriptTextSize.standard)
             Divider()
             Picker("Density", selection: $density) {
                 Text("Compact").tag("compact")
@@ -140,7 +183,7 @@ struct TranscriptView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("Transcript text size and density")
+        .help("Text size and density (⌘+ and ⌘−)")
         .accessibilityLabel("Text size and density")
     }
 
@@ -149,72 +192,84 @@ struct TranscriptView: View {
                 set: { if !$0 { state.previewImage = nil } })
     }
 
-    private var header: some View {
-        HStack(spacing: 6) {
-            Text(chatJID.hasSuffix("@g.us") ? "#" : "@")
-                .font(.system(size: 13, weight: .bold, design: .monospaced))
-                .foregroundStyle(.secondary)
-            Text(headerName)
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .lineLimit(1)
-            if isGroup {
-                Text("\(state.chatMembers[chatJID]?.count ?? 0)")
+    /// Name, size of the group, and what can be done with the chat. The raw
+    /// JID and LID live in the chat menu: nobody reads them here, and in a
+    /// narrow window they pushed the name out.
+    private func header(hasRoomForPanel: Bool) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Text(isGroup ? "#" : "@")
+                    .font(.system(size: 14, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text(state.chatTitle(chatJID))
+                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            if isGroup, let count = state.chatMembers[chatJID]?.count, count > 0 {
+                Text("\(count) member\(count == 1 ? "" : "s")")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
-                // Raw group identifier: small and tertiary, but selectable so
-                // it can be copied (select + ⌘C) for sharing/invites.
-                Text(chatJID)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                    .help("Group identifier — select and press ⌘C to copy")
-            } else {
-                // Direct chat: BOTH identity forms next to the name, header
-                // only (same treatment as groups). The @lid twin appears
-                // once the lid map knows it; selectable for copy.
-                Text(chatJID)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                if let lid = state.lid(forChat: chatJID), lid != chatJID {
-                    Text("· \(lid)")
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                }
+                    .fixedSize()
             }
-            Spacer()
+            Spacer(minLength: 8)
             typographyMenu
-            if isGroup {
-                Button {
-                    showMemberPanel.toggle()
-                } label: {
-                    Image(systemName: showMemberPanel ? "person.2.fill" : "person.2")
-                        .foregroundStyle(showMemberPanel ? Color.accentColor : .secondary)
-                }
-                .buttonStyle(.plain)
-                .help(showMemberPanel ? "Hide members" : "Show members")
-                .accessibilityLabel("Members panel")
-                .accessibilityValue(showMemberPanel ? "shown" : "hidden")
+            Menu {
+                ChatMenuItems(chat: state.chatRecord(chatJID) ?? Self.unlistedChat(chatJID),
+                              actions: state, identifiers: true)
+            } label: {
+                Image(systemName: "ellipsis.circle").foregroundStyle(.secondary)
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Mute, pin, mark as work, copy identifiers")
+            .accessibilityLabel("Chat actions")
+            panelButton(hasRoomForPanel: hasRoomForPanel)
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
+        .padding(.horizontal, 12).padding(.vertical, 7)
     }
 
-    private var headerName: String {
-        guard let chat = state.chats.first(where: { $0.jid == chatJID }) else {
-            return AppState.prettyJID(chatJID)
+    private func panelButton(hasRoomForPanel: Bool) -> some View {
+        let shown = hasRoomForPanel ? (isGroup ? showMemberPanel : showsContact) : showsPanelPopover
+        let icon = isGroup ? "person.2" : "person.crop.circle"
+        let what = isGroup ? "members" : "contact info"
+        return Button {
+            if !hasRoomForPanel {
+                showsPanelPopover.toggle()
+            } else if isGroup {
+                showMemberPanel.toggle()
+            } else {
+                showsContact.toggle()
+            }
+        } label: {
+            Image(systemName: shown ? icon + ".fill" : icon)
+                .foregroundStyle(shown ? Color.accentColor : .secondary)
+                .frame(minWidth: 24, minHeight: 20)
+                .contentShape(Rectangle())
         }
-        return chat.display_name.isEmpty ? AppState.prettyJID(chat.jid) : chat.display_name
+        .buttonStyle(.plain)
+        .help((shown ? "Hide " : "Show ") + what + (isGroup ? " (⇧⌘M)" : ""))
+        .accessibilityLabel(isGroup ? "Members panel" : "Contact info panel")
+        .accessibilityValue(shown ? "shown" : "hidden")
+        .popover(isPresented: $showsPanelPopover, arrowEdge: .bottom) {
+            sidePanel
+                .environmentObject(state)
+                .frame(width: 250, height: 420)
+        }
     }
 
+    /// A chat the list does not hold (opened from a wa.me link).
+    private static func unlistedChat(_ jid: String) -> Chat {
+        Chat(jid: jid, kind: jid.hasSuffix("@g.us") ? "group" : "direct", display_name: "",
+             unread_count: 0, mentioned_unread: 0, is_pinned: false, is_muted: false)
+    }
 }
+
+/// Why a transcript has no rows.
+enum TranscriptPhase { case loading, failed, loaded }
 
 /// Equatable list wrapper: skips re-diffing 200 rows when nothing relevant
 /// changed (receipt storms, media decodes, inbox polls re-render the parent —
@@ -222,6 +277,7 @@ struct TranscriptView: View {
 private struct MessageList: View, Equatable {
     let chatJID: String
     let messages: [Message]
+    let phase: TranscriptPhase
     let nickColumn: CGFloat
     // Passed as a value (not read from state here): this struct is Equatable,
     // and environment reads inside body would bypass the == wall.
@@ -234,6 +290,8 @@ private struct MessageList: View, Equatable {
     @EnvironmentObject private var state: AppState
     @State private var loadingOlder = false
     @State private var atBottom = true
+    /// Messages from others that arrived while the reader was further up.
+    @State private var newBelow = 0
     @State private var jumping = false
     @State private var flashID: Int64?
     /// Increments on every flash; the expiry task only clears the flash if
@@ -249,7 +307,7 @@ private struct MessageList: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static func == (lhs: MessageList, rhs: MessageList) -> Bool {
-        lhs.chatJID == rhs.chatJID && lhs.nickColumn == rhs.nickColumn
+        lhs.chatJID == rhs.chatJID && lhs.phase == rhs.phase && lhs.nickColumn == rhs.nickColumn
             && lhs.messages == rhs.messages && lhs.unreadBoundary == rhs.unreadBoundary
             && lhs.fontSize == rhs.fontSize && lhs.rowPadding == rhs.rowPadding
             && lhs.pageRenderVersion == rhs.pageRenderVersion
@@ -298,6 +356,7 @@ private struct MessageList: View, Equatable {
                                           labels: MessageBubble.Labels(m, from: state),
                                           image: state.mediaImages[m.id],
                                           mediaBusy: state.mediaBusy.contains(m.id),
+                                          mediaMissing: state.missingLocalMedia.contains(m.id),
                                           actions: state,
                                           onJumpQuote: { id in jumpToMessage(id, proxy: proxy) })
                                 .equatable()
@@ -310,7 +369,10 @@ private struct MessageList: View, Equatable {
                     Color.clear
                         .frame(height: 1)
                         .id("bottom")
-                        .onAppear { atBottom = true }
+                        .onAppear {
+                            atBottom = true
+                            newBelow = 0
+                        }
                         .onDisappear { atBottom = false }
                 }
             }
@@ -334,7 +396,7 @@ private struct MessageList: View, Equatable {
                 return selectedRowID != nil ? .handled : .ignored }
             .onKeyPress("r") { replyToSelection() }
             // Open Snooze / React panels answer to the keys they display.
-            .onKeyPress(keys: ["h", "t", "w", "1", "2", "3", "4"]) { press in
+            .onKeyPress(keys: ["h", "t", "w", "1", "2", "3", "4", "5", "6"]) { press in
                 panelKey(press.characters)
             }
             .onKeyPress(.escape) {
@@ -344,20 +406,12 @@ private struct MessageList: View, Equatable {
                 reactFor = nil
                 return .handled
             }
-            .overlay(alignment: .bottom) {
-                if !atBottom && !messages.isEmpty {
-                    Button {
-                        withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo("bottom", anchor: .bottom) }
-                    } label: {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                            .background(Circle().fill(.regularMaterial))
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.bottom, 10)
-                    .help("Jump to latest")
-                    .accessibilityLabel("Jump to latest message")
+            .overlay {
+                if messages.isEmpty { placeholder }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom && !messages.isEmpty && snoozeFor == nil && reactFor == nil {
+                    jumpButton(proxy)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -365,15 +419,18 @@ private struct MessageList: View, Equatable {
                     SnoozePanel(rowID: id) { snoozeFor = nil }
                         .padding(12)
                 } else if let id = reactFor {
-                    ReactionPanel(rowID: id) { reactFor = nil }
+                    ReactionPanel(rowID: id, mine: ownReaction(to: id)) { reactFor = nil }
                         .padding(12)
                 }
             }
             // New message while reading at the bottom: snap (no animation —
             // a busy group must not make the transcript swim).
-            .onChange(of: messages.last?.id) { _, _ in
-                if atBottom {
+            .onChange(of: messages.last?.id) { old, _ in
+                // Negative ids are messages just sent from here: always show.
+                if atBottom || (messages.last?.id ?? 0) < 0 {
                     proxy.scrollTo("bottom", anchor: .bottom)
+                } else if let old, let index = messages.lastIndex(where: { $0.id == old }) {
+                    newBelow += messages[(index + 1)...].filter { !$0.from_me }.count
                 }
             }
             .onAppear {
@@ -396,11 +453,61 @@ private struct MessageList: View, Equatable {
                 selectedRowID = nil
                 snoozeFor = nil
                 reactFor = nil
+                newBelow = 0
                 // The list outlives chat switches: reading history in one
                 // chat must not leave the next one parked mid-transcript.
                 showLatestUnlessAnchored(proxy)
             }
         }
+    }
+
+    private func jumpButton(_ proxy: ScrollViewProxy) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo("bottom", anchor: .bottom) }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.down")
+                if newBelow > 0 { Text("\(newBelow) new") }
+            }
+            .font(.system(size: 12, weight: .bold, design: .monospaced))
+            .foregroundStyle(newBelow > 0 ? Color.accentColor : .secondary)
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(Capsule().fill(.regularMaterial)
+                .overlay(Capsule().strokeBorder(.quaternary)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 18).padding(.bottom, 10)
+        .help("Jump to the latest message")
+        .accessibilityLabel(newBelow > 0 ? "\(newBelow) new messages, jump to latest" : "Jump to latest message")
+    }
+
+    /// An empty transcript always says why.
+    @ViewBuilder
+    private var placeholder: some View {
+        switch phase {
+        case .loading:
+            // The local core answers in milliseconds: a spinner at once
+            // would only flash on every chat switch.
+            DelayedView { ProgressView("Loading messages…").controlSize(.small) }
+        case .failed:
+            VStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 28)).foregroundStyle(.orange).accessibilityHidden(true)
+                Text("Couldn't load the messages").font(.title3)
+                Button("Try Again") { Task { await state.retryTranscript(chatJID) } }
+            }
+        case .loaded:
+            VStack(spacing: 6) {
+                Text("No messages yet").font(.title3).foregroundStyle(.secondary)
+                Text("Write the first one below.").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func ownReaction(to rowID: Int64) -> String? {
+        let own = state.ownReactorJIDs(in: chatJID)
+        return messages.first { $0.id == rowID }?.reactions?.first { own.contains($0.reactor_jid) }?.emoji
     }
 
     /// Opens on the latest messages. `defaultScrollAnchor(.bottom)` does not
@@ -436,9 +543,9 @@ private struct MessageList: View, Equatable {
 
     private func panelKey(_ characters: String) -> KeyPress.Result {
         if let id = snoozeFor,
-           let option = SnoozePanel.options.first(where: { String($0.key) == characters }) {
+           let option = SnoozeOption.all.first(where: { String($0.key) == characters }) {
             Task {
-                if await state.snoozeMessage(rowID: id, until: option.until(), label: option.label) {
+                if await state.snoozeMessage(rowID: id, until: option.until()) {
                     snoozeFor = nil
                 }
             }
@@ -447,8 +554,9 @@ private struct MessageList: View, Equatable {
         if let id = reactFor, let number = Int(characters),
            ReactionPanel.emojis.indices.contains(number - 1) {
             let emoji = ReactionPanel.emojis[number - 1]
+            let removes = ownReaction(to: id) == emoji
             reactFor = nil
-            Task { await state.react(rowID: id, emoji: emoji) }
+            Task { await state.react(rowID: id, emoji: removes ? "" : emoji) }
             return .handled
         }
         return .ignored
@@ -577,27 +685,27 @@ private struct MessageList: View, Equatable {
 struct DateDivider: View {
     let timestamp: Int64
 
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "EEE d MMM"
-        return f
-    }()
-
-    private var label: String {
-        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
-        let cal = Calendar.current
-        if cal.isDateInToday(date) { return "Today" }
-        if cal.isDateInYesterday(date) { return "Yesterday" }
-        return Self.dayFormatter.string(from: date)
-    }
-
     var body: some View {
-        Text(label)
-            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+        Text(DisplayDate.day(timestamp))
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
             .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// Shows its content only when the wait is long enough to notice.
+struct DelayedView<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @State private var visible = false
+
+    var body: some View {
+        ZStack { if visible { content() } }
+            .task {
+                try? await Task.sleep(for: .milliseconds(350))
+                if !Task.isCancelled { visible = true }
+            }
     }
 }
 
@@ -662,54 +770,36 @@ struct SnoozePanel: View {
     let onDismiss: () -> Void
     @EnvironmentObject var state: AppState
 
-    /// Shared with MessageList's key handling: the letter shown is the
-    /// letter that works. Deadlines are computed when chosen, not when the
-    /// panel opened.
-    struct Option {
-        let title: String
-        let key: Character
-        /// Toast wording, matching the transcript context menu.
-        let label: String
-        let until: @MainActor () -> Int64
-    }
-
-    static let options: [Option] = [
-        Option(title: "In 1 hour", key: "h", label: "1 hour", until: { AppState.snoozeOneHour }),
-        Option(title: "Tomorrow 9am", key: "t", label: "tomorrow 9am", until: { AppState.nextMorning() }),
-        Option(title: "Next week", key: "w", label: "next week", until: { AppState.snoozeNextWeek() }),
-    ]
-
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("SNOOZE")
-                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 8).padding(.top, 6)
+                .padding(.horizontal, 10).padding(.top, 8)
                 .accessibilityAddTraits(.isHeader)
-            ForEach(Self.options, id: \.key) { option($0) }
+            ForEach(SnoozeOption.all) { option($0) }
         }
-        .background(RoundedRectangle(cornerRadius: 6).fill(.regularMaterial)
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary)))
-        .frame(width: 150)
+        .padding(.bottom, 4)
+        .frame(width: 210)
+        .background(RoundedRectangle(cornerRadius: 8).fill(.regularMaterial)
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary)))
     }
 
-    private func option(_ option: Option) -> some View {
+    private func option(_ option: SnoozeOption) -> some View {
         Button {
             Task {
-                if await state.snoozeMessage(rowID: rowID, until: option.until(), label: option.label) {
-                    onDismiss()
-                }
+                if await state.snoozeMessage(rowID: rowID, until: option.until()) { onDismiss() }
             }
         } label: {
             HStack {
-                Text(option.title).font(.system(size: 11.5, design: .monospaced))
+                Text(option.title).font(.system(size: 12, design: .monospaced))
                 Spacer()
                 Text(String(option.key).uppercased())
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 8).padding(.vertical, 4)
+            .padding(.horizontal, 10).padding(.vertical, 5)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -717,52 +807,61 @@ struct SnoozePanel: View {
     }
 }
 
-/// Reaction picker for the selected row (E key); 1–4 pick by keyboard.
+/// Reaction picker for the selected row (E key); 1–6 pick by keyboard.
 struct ReactionPanel: View {
     let rowID: Int64
+    /// The reaction already given: picking it again takes it back.
+    let mine: String?
     let onDismiss: () -> Void
     @EnvironmentObject var state: AppState
 
     /// Quick reactions — shared with the row context menu and MessageList's
     /// number-key handling.
-    static let emojis = ["👍", "❤️", "😂", "✅"]
+    static let emojis = ["👍", "❤️", "😂", "✅", "🙏", "😮"]
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(Array(Self.emojis.enumerated()), id: \.element) { index, emoji in
                 Button {
                     Task {
-                        await state.react(rowID: rowID, emoji: emoji)
+                        await state.react(rowID: rowID, emoji: emoji == mine ? "" : emoji)
                         onDismiss()
                     }
                 } label: {
-                    VStack(spacing: 0) {
+                    VStack(spacing: 1) {
                         Text(emoji)
-                            .font(.system(size: 16))
+                            .font(.system(size: 18))
                         Text("\(index + 1)")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
-                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 6)
+                        .fill(emoji == mine ? Color.accentColor.opacity(0.35) : .clear))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(emoji == mine ? "Remove your reaction" : "React with \(emoji)")
+                .accessibilityAddTraits(emoji == mine ? .isSelected : [])
             }
         }
-        .background(RoundedRectangle(cornerRadius: 6).fill(.regularMaterial)
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary)))
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 8).fill(.regularMaterial)
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary)))
     }
 }
 
 /// Isolated composer: keystrokes re-render only this view, never the
 /// 200-row transcript list above it. Typing "@…" in a group opens a member
-/// mention popup (click / Tab / Enter to accept).
+/// mention popup (↑/↓ to choose, Tab / Return / click to accept).
 struct ComposerBar: View {
     /// Owning chat: switching chats must clear the mention popup, but the
     /// DRAFT is preserved per chat in state.draftStore — peeking at another
     /// conversation must not lose a half-typed message.
     let chatJID: String
+    /// Same size as the transcript above: what is typed reads like what is sent.
+    let fontSize: Double
     @EnvironmentObject var state: AppState
     @State private var draft = ""
     @State private var fieldFocused = false
@@ -774,6 +873,8 @@ struct ComposerBar: View {
     @State private var mentionMembers: [APIClient.GroupMember] = []
     @State private var mentionPrefix = ""
     @State private var mentionActive = false
+    /// Highlighted suggestion: the one Return and Tab accept.
+    @State private var mentionIndex = 0
 
     /// Members matching the typed "@prefix" (empty prefix = first few).
     private var mentionSuggestions: [APIClient.GroupMember] {
@@ -849,6 +950,7 @@ struct ComposerBar: View {
             // members kept popping up — even in direct chats.
             mentionMembers = []
         }
+        .onChange(of: mentionPrefix) { _, _ in mentionIndex = 0 }
         .onDisappear { mentionActive = false }
     }
 
@@ -859,9 +961,10 @@ struct ComposerBar: View {
                 Rectangle().fill(Color.accentColor).frame(width: 2, height: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(state.nameFor(reply.sender_jid)).font(.caption.bold())
-                    Text(reply.text ?? reply.media?.kind.capitalized ?? "")
+                    Text(Self.quoteText(reply, in: state))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
+                .accessibilityElement(children: .combine)
                 Spacer()
                 Button {
                     state.clearReply(for: chatJID)
@@ -869,12 +972,17 @@ struct ComposerBar: View {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Cancel reply")
+                .help("Cancel reply (Esc)")
                 .accessibilityLabel("Cancel reply")
             }
             .padding(.horizontal, 12).padding(.vertical, 4)
             .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary.opacity(0.35)))
         }
+    }
+
+    private static func quoteText(_ message: Message, in state: AppState) -> String {
+        if let text = message.text, !text.isEmpty { return state.resolveBareMentionTokens(in: text) }
+        return message.media.map { MediaText.label(kind: $0.kind, filename: $0.filename) } ?? ""
     }
 
     /// Icon for a staged attachment, by MIME family (UTType lookup with the
@@ -929,7 +1037,7 @@ struct ComposerBar: View {
         if mediaSubmitAction.isSubmitting {
             return "Sending \(mediaSubmitAction.sendingIndex) of \(mediaSubmitAction.sendingTotal)…"
         }
-        return "\(attachments.count) files — the message goes as the first file's caption"
+        return "\(attachments.count) files. Your text becomes the first file's caption."
     }
 
     private var inputRow: some View {
@@ -937,23 +1045,46 @@ struct ComposerBar: View {
             if mediaSubmitAction.isSubmitting || state.sendingMedia {
                 ProgressView().controlSize(.small).padding(.bottom, 10)
             }
-            Button(action: pickFiles) {
-                Image(systemName: "paperclip")
-            }
-            .buttonStyle(.plain)
-            .help("Attach files (or paste / drop them) — type a caption, send together")
-            .accessibilityLabel("Attach files")
-            .padding(.bottom, 6)
+            toolButton("paperclip", label: "Attach files",
+                       help: "Attach files. You can also paste or drop them here.", action: pickFiles)
+            toolButton("face.smiling", label: "Emoji and symbols",
+                       help: "Emoji and symbols (⌃⌘Space)", action: showEmojiPicker)
             inputField
             Button(action: { Task { await submit() } }) {
                 Image(systemName: "paperplane.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(canSend ? Color.accentColor : .secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(!canSend)
-            .help("Send (Return)")
+            .help("Send (Return). Shift-Return starts a new line.")
             .accessibilityLabel("Send")
-            .keyboardShortcut(.return, modifiers: .command)
-            .padding(.bottom, 8)
+            .padding(.bottom, 3)
         }
+    }
+
+    private func toolButton(_ icon: String, label: String, help: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(label)
+        .padding(.bottom, 3)
+    }
+
+    /// The system picker types into the first responder, so the field takes
+    /// focus first.
+    private func showEmojiPicker() {
+        state.composerFocusRequest += 1
+        DispatchQueue.main.async { NSApp.orderFrontCharacterPalette(nil) }
     }
 
     private var canSend: Bool {
@@ -1024,16 +1155,10 @@ struct ComposerBar: View {
                 MentionTextView(
                     text: $draft,
                     resolvedLabels: Array(state.mentionTargets.values),
-                    font: .monospacedSystemFont(ofSize: 12.5, weight: .regular),
-                    enterInterceptor: {
-                        // Enter with the popup open accepts the first match.
-                        if let first = mentionSuggestions.first {
-                            acceptMention(first)
-                            return true
-                        }
-                        return false
-                    },
-                    onEnter: { submitFromKeyboard() },
+                    font: .monospacedSystemFont(ofSize: fontSize, weight: .regular),
+                    spokenLabel: "Message \(state.chatTitle(chatJID))",
+                    onCommand: handleCommand,
+                    onEnter: { Task { await submit() } },
                     onFocusChange: { fieldFocused = $0 },
                     onFileDrop: { attach($0) },
                     focusRequest: state.composerFocusRequest
@@ -1041,48 +1166,64 @@ struct ComposerBar: View {
                 // Placeholder: an NSTextView has none of its own. Offsets
                 // mirror TextKit's line-fragment padding.
                 if draft.isEmpty {
-                    Text("Message…")
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .padding(EdgeInsets(top: 3, leading: 10, bottom: 0, trailing: 10))
+                    Text("Message \(state.chatTitle(chatJID))…")
+                        .font(.system(size: fontSize, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(EdgeInsets(top: 0, leading: 5, bottom: 0, trailing: 10))
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
-            .padding(6)
-            .background(RoundedRectangle(cornerRadius: 2).fill(.quaternary.opacity(0.35)))
+            .padding(.horizontal, 6).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.35)))
+            .overlay(RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(fieldFocused ? Color.accentColor.opacity(0.6) : .clear))
         }
     }
 
-    /// Popup: click a row, Tab or Return accepts the first match, Esc
-    /// dismisses (Return is intercepted while the popup is open).
-    private var mentionPopup: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(mentionSuggestions.enumerated()), id: \.element.jid) { idx, m in
-                mentionRow(m, tabAccept: idx == 0)
-            }
-            // Esc closes the popup; invisible landing spot for .cancelAction.
-            Button("Dismiss suggestions") { mentionActive = false }
-                .keyboardShortcut(.cancelAction)
-                .opacity(0)
-                .frame(height: 0)
+    /// Keys the popup and the reply banner use while the field has focus.
+    private func handleCommand(_ command: ComposerCommand) -> Bool {
+        let suggestions = mentionSuggestions
+        switch command {
+        case .up where !suggestions.isEmpty:
+            mentionIndex = (highlighted(in: suggestions) + suggestions.count - 1) % suggestions.count
+        case .down where !suggestions.isEmpty:
+            mentionIndex = (highlighted(in: suggestions) + 1) % suggestions.count
+        case .accept where !suggestions.isEmpty, .tab where !suggestions.isEmpty:
+            acceptMention(suggestions[highlighted(in: suggestions)])
+        case .cancel where mentionActive && !suggestions.isEmpty:
+            mentionActive = false
+        case .cancel where state.reply(for: chatJID) != nil:
+            state.clearReply(for: chatJID)
+        default:
+            return false
         }
+        return true
+    }
+
+    /// The list can shrink under the highlight while the roster loads.
+    private func highlighted(in suggestions: [APIClient.GroupMember]) -> Int {
+        min(mentionIndex, suggestions.count - 1)
+    }
+
+    /// The popup never takes the keyboard: the field keeps it and passes
+    /// ↑ ↓ Return Tab Esc on (`handleCommand`).
+    private var mentionPopup: some View {
+        let suggestions = mentionSuggestions
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(suggestions.enumerated()), id: \.element.jid) { index, member in
+                mentionRow(member, highlighted: index == highlighted(in: suggestions))
+            }
+        }
+        .padding(4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 6).fill(.regularMaterial))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+        .background(RoundedRectangle(cornerRadius: 8).fill(.regularMaterial))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
         .padding(.bottom, 2)
     }
 
-    @ViewBuilder
-    private func mentionRow(_ m: APIClient.GroupMember, tabAccept: Bool) -> some View {
-        let row = mentionRowButton(m)
-        if tabAccept {
-            row.keyboardShortcut(.tab, modifiers: [])
-        } else {
-            row
-        }
-    }
-
-    private func mentionRowButton(_ m: APIClient.GroupMember) -> some View {
+    private func mentionRow(_ m: APIClient.GroupMember, highlighted: Bool) -> some View {
         Button {
             acceptMention(m)
         } label: {
@@ -1091,18 +1232,27 @@ struct ComposerBar: View {
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundStyle(IRCPalette.nickColor(state.nickColorKey(for: m.jid)))
                     .lineLimit(1)
-                if m.role == "admin" || m.role == "superadmin" {
-                    Text(m.role)
-                        .font(.system(size: 9, design: .monospaced))
+                if let role = GroupRole.label(m.role) {
+                    Text(role)
+                        .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if highlighted {
+                    Text("⏎")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 5)
+                .fill(highlighted ? Color.accentColor.opacity(0.25) : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(highlighted ? .isSelected : [])
     }
 
     private func mentionRowTitle(_ m: APIClient.GroupMember) -> String {
@@ -1112,14 +1262,12 @@ struct ComposerBar: View {
     /// Track the trailing "@token" being typed; (re)try the member load
     /// while it's empty — a failed fetch must not kill autocomplete.
     private func updateMentionState(_ d: String) {
-        guard let range = d.range(of: #"(?:^|\s)@([A-Za-z0-9_]*)$"#, options: .regularExpression),
-              let at = d[range].firstIndex(of: "@") else {
+        guard let prefix = MentionQuery.prefix(in: d) else {
             mentionActive = false
             mentionPrefix = ""
             return
         }
-        let token = d[range]
-        mentionPrefix = String(token[token.index(after: at)...])
+        mentionPrefix = prefix
         if !mentionActive {
             mentionActive = true
         }
@@ -1136,24 +1284,13 @@ struct ComposerBar: View {
 
     private func acceptMention(_ m: APIClient.GroupMember) {
         let label = label(for: m)
-        guard let range = draft.range(of: #"(?:^|\s)@([A-Za-z0-9_]*)$"#, options: .regularExpression) else {
-            return
-        }
+        guard let range = MentionQuery.range(in: draft) else { return }
         draft.removeSubrange(range)
         if !draft.isEmpty && !draft.hasSuffix(" ") { draft += " " }
         draft += "@\(label) "
         state.setMentionTarget(m.jid, label: label, for: chatJID)
         mentionActive = false
         mentionPrefix = ""
-    }
-
-    /// Enter with suggestions open accepts the first match instead of sending.
-    private func submitFromKeyboard() {
-        if let first = mentionSuggestions.first {
-            acceptMention(first)
-            return
-        }
-        Task { await submit() }
     }
 
     private func submit() async {
@@ -1265,6 +1402,7 @@ struct MessageBubble: View, Equatable {
         var quote: String?
         var replyAuthor: String
         var ownUserPart: String
+        var reactions: [ReactionChip]
         /// Bumps when contact names reload: re-renders mention labels.
         var namesVersion: Int
 
@@ -1278,6 +1416,7 @@ struct MessageBubble: View, Equatable {
                 quote = nil
                 replyAuthor = ""
             }
+            reactions = ReactionChip.chips(for: m, in: state)
             ownUserPart = state.ownJID.map { String($0.prefix(while: { $0 != "@" })) } ?? ""
             namesVersion = state.contactNamesVersion
         }
@@ -1293,6 +1432,8 @@ struct MessageBubble: View, Equatable {
     /// Decoded preview for visual media (nil until loaded).
     var image: NSImage?
     var mediaBusy = false
+    /// The file behind a "downloaded" row is gone again.
+    var mediaMissing = false
     /// Action target only: never read while rendering.
     let actions: AppState
     var onJumpQuote: (String) -> Void = { _ in }
@@ -1303,7 +1444,7 @@ struct MessageBubble: View, Equatable {
             && lhs.timeColumn == rhs.timeColumn && lhs.nickColumn == rhs.nickColumn
             && lhs.fontSize == rhs.fontSize && lhs.rowPadding == rhs.rowPadding
             && lhs.labels == rhs.labels && lhs.image === rhs.image
-            && lhs.mediaBusy == rhs.mediaBusy
+            && lhs.mediaBusy == rhs.mediaBusy && lhs.mediaMissing == rhs.mediaMissing
     }
 
     /// weechat-style table row: fixed right-aligned time column, fixed
@@ -1311,43 +1452,23 @@ struct MessageBubble: View, Equatable {
     /// the same x and wraps align under the text column.
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
-            Text(IRCLineText.timeString(message.timestamp))
+            Text(DisplayDate.time(message.timestamp))
                 .font(.system(size: fontSize - 1.5, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .frame(width: timeColumn, alignment: .trailing)
+                .help(DisplayDate.full(message.timestamp))
+                .accessibilityHidden(true) // part of the sender's label
 
-            Text(labels.nick)
-                .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
-                .foregroundStyle(nickColor)
-                .lineLimit(2)
-                .multilineTextAlignment(.trailing)
+            SenderNick(name: labels.nick, color: nickColor, size: fontSize)
                 .frame(width: nickColumn + 12, alignment: .topTrailing)
                 .padding(.leading, 12)
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    actions.openProfileRequest(for: message.sender_jid, in: message.chat_jid)
-                }
-                .help("Click to view profile")
+                .onTapGesture { openProfile() }
+                .help(message.from_me ? "" : "Show profile")
+                .accessibilityLabel(spokenHeader)
+                .accessibilityAddTraits(message.from_me ? [] : .isButton)
 
             VStack(alignment: .leading, spacing: 0) {
-                if message.starred == true || message.done == true {
-                    // Local work state, visible on the row: a star or done
-                    // marker that was previously write-only (the action
-                    // succeeded with nothing to show for it).
-                    HStack(spacing: 4) {
-                        if message.starred == true {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 8))
-                                .foregroundStyle(.yellow)
-                        }
-                        if message.done == true {
-                            Text("✓ done")
-                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.green)
-                        }
-                    }
-                    .padding(.leading, 4)
-                }
                 if let quoted = labels.quote {
                     // Quoted text carries raw mention tokens (the quoted
                     // message's own mentioned_jids are gone) — Labels
@@ -1356,14 +1477,15 @@ struct MessageBubble: View, Equatable {
                         .onTapGesture { onJumpQuote(message.reply_to_id ?? "") }
                         .onHover { quoteHover = $0 }
                         .opacity(quoteHover ? 1 : 0.85)
-                        .help("Jump to quoted message")
+                        .help("Jump to the quoted message")
+                        .accessibilityAddTraits(.isButton)
                 }
-                IRCLineText(message: message, fontSize: fontSize,
-                            ownUserPart: labels.ownUserPart,
-                            namesVersion: labels.namesVersion, names: actions)
-                    .padding(.leading, 4)
+                if hasText { line }
                 failedLine
                 mediaAttachment
+                // A bare photo has no words: its marks go under it, and
+                // without marks there is no empty line beside the nick.
+                if !hasText && IRCLineText.hasMarks(message) { line }
                 reactionChips
             }
         }
@@ -1374,9 +1496,43 @@ struct MessageBubble: View, Equatable {
         .onAppear { actions.messageRowDidAppearProxy(rowID: message.id) }
     }
 
+    private var hasText: Bool { IRCLineText.hasText(message) }
+
+    private var line: some View {
+        IRCLineText(message: message, fontSize: fontSize,
+                    ownUserPart: labels.ownUserPart,
+                    namesVersion: labels.namesVersion, names: actions)
+            .padding(.leading, 4)
+    }
+
+    private func openProfile() {
+        guard !message.from_me else { return }
+        actions.openProfileRequest(for: message.sender_jid, in: message.chat_jid)
+    }
+
+    /// "Ann Lee, 14:05, edited, starred": who, when and the states the line
+    /// shows as glyphs. The text itself stays its own element, or VoiceOver
+    /// could not reach the links in it.
+    private var spokenHeader: String {
+        var parts = [message.from_me ? "You" : labels.nick, DisplayDate.time(message.timestamp)]
+        if message.has_mention && !message.from_me { parts.append("mentions you") }
+        if message.forwarded == true { parts.append("forwarded") }
+        if (message.edited_ts ?? 0) > 0 { parts.append("edited") }
+        if message.starred == true { parts.append("starred") }
+        if message.done == true { parts.append("done") }
+        if message.from_me {
+            switch message.receipt_status {
+            case "pending": parts.append("sending")
+            case "failed": parts.append("not sent")
+            case let status?: parts.append(status)
+            case nil: break
+            }
+        }
+        return parts.joined(separator: ", ")
+    }
+
     private var nickColor: Color {
-        message.from_me ? Color(red: 0.95, green: 0.60, blue: 0.15)
-                        : IRCPalette.nickColor(labels.nickColorKey)
+        message.from_me ? IRCPalette.ownColor : IRCPalette.nickColor(labels.nickColorKey)
     }
 
     /// weechat highlight: lines that mention you get a full-row tint.
@@ -1418,43 +1574,24 @@ struct MessageBubble: View, Equatable {
     @ViewBuilder
     private var mediaAttachment: some View {
         if let media = message.media, !message.revoked {
-            MediaBubble(message: message, media: media, image: image,
-                        busy: mediaBusy, actions: actions)
-                .frame(maxWidth: 220, maxHeight: 200, alignment: .leading)
+            MediaBubble(message: message, media: media, image: image, busy: mediaBusy,
+                        missing: mediaMissing, fontSize: fontSize, actions: actions)
                 .padding(.leading, 4)
+                .padding(.vertical, 2)
         }
-    }    /// Tiny clickable reaction chips (own reaction removable by click).
+    }
+
     @ViewBuilder
     private var reactionChips: some View {
-        let reactions = message.reactions ?? []
-        if !reactions.isEmpty {
-            let grouped = Dictionary(grouping: reactions, by: { $0.emoji })
-                .map { (emoji: $0.key, users: $0.value) }
-                .sorted { ($0.users.count, $1.emoji) > ($1.users.count, $0.emoji) }
+        if !labels.reactions.isEmpty {
             HStack(spacing: 4) {
-                ForEach(grouped, id: \.emoji) { g in
-                    Button {
-                        // In LID-addressed groups our own reaction is stored
-                        // under the @lid twin — compare both forms or the
-                        // toggle re-reacts instead of removing.
-                        let ownLID = actions.chatMembers[message.chat_jid]?
-                            .first { $0.jid == actions.ownJID }?.lid
-                        let mine = g.users.contains {
-                            $0.reactor_jid == actions.ownJID
-                                || (ownLID != nil && $0.reactor_jid == ownLID)
-                        }
-                        Task {
-                            await actions.react(rowID: message.id, emoji: mine ? "" : g.emoji)
-                        }
-                    } label: {
-                        Text("\(g.emoji) \(g.users.count)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                ForEach(labels.reactions, id: \.emoji) { chip in
+                    ReactionChipView(chip: chip) {
+                        Task { await actions.react(rowID: message.id, emoji: chip.mine ? "" : chip.emoji) }
                     }
-                    .buttonStyle(.plain)
                 }
             }
-            .padding(.leading, 4)
+            .padding(.leading, 4).padding(.vertical, 2)
         }
     }
 
@@ -1470,18 +1607,18 @@ struct MessageBubble: View, Equatable {
     private var failedLine: some View {
         if message.from_me && message.receipt_status == "failed" {
             HStack(spacing: 6) {
-                Text("✗ failed")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.red)
+                Text("✗ not sent")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color(red: 1, green: 0.45, blue: 0.42))
                 if canRetry {
                     Button("Retry") { Task { await actions.retrySend(message) } }
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .buttonStyle(.plain)
                         .foregroundStyle(Color.accentColor)
                         .help("Send again")
                 } else {
-                    Text("re-attach to resend")
-                        .font(.system(size: 10, design: .monospaced))
+                    Text("attach the file again to resend it")
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -1509,6 +1646,11 @@ struct MessageBubble: View, Equatable {
                     NSPasteboard.general.setString(text, forType: .string)
                 }
             }
+            if let media = message.media, !message.revoked {
+                Button(media.kind == "image" ? "Save Photo…" : "Save File…") {
+                    Task { await actions.saveMediaToDisk(message) }
+                }
+            }
             // id > 0: optimistic temp rows have negative ids — the server
             // has no message to revoke, Delete would 404.
             if message.from_me && !message.revoked && message.id > 0 {
@@ -1520,20 +1662,26 @@ struct MessageBubble: View, Equatable {
                 }
             }
             Divider()
-            ForEach(ReactionPanel.emojis, id: \.self) { emoji in
-                Button(emoji) { Task { await actions.react(rowID: message.id, emoji: emoji) } }
+            Menu("React") {
+                ForEach(ReactionPanel.emojis, id: \.self) { emoji in
+                    Button(emoji) { Task { await actions.react(rowID: message.id, emoji: emoji) } }
+                }
+                if labels.reactions.contains(where: \.mine) {
+                    Divider()
+                    Button("Remove My Reaction") { Task { await actions.react(rowID: message.id, emoji: "") } }
+                }
             }
             Divider()
-            Button(message.done == true ? "Mark Not Done" : "✓ Done") {
+            Button(message.done == true ? "Mark Not Done" : "Done") {
                 Task { await actions.markDone(message, done: !(message.done ?? false)) }
             }
                 .keyboardShortcut("d", modifiers: [])
-            Button("Snooze 1 hour") {
-                Task { await actions.snoozeMessage(rowID: message.id, until: AppState.snoozeOneHour, label: "1 hour") }
-            }
-                .keyboardShortcut("s", modifiers: [])
-            Button("Snooze until tomorrow 09:00") {
-                Task { await actions.snoozeMessage(rowID: message.id, until: AppState.nextMorning(), label: "tomorrow 9am") }
+            Menu("Snooze") {
+                ForEach(SnoozeOption.all) { option in
+                    Button(option.title) {
+                        Task { await actions.snoozeMessage(rowID: message.id, until: option.until()) }
+                    }
+                }
             }
             Button(message.starred == true ? "Unstar" : "Star") {
                 Task { await actions.starMessage(message) }
@@ -1543,148 +1691,307 @@ struct MessageBubble: View, Equatable {
 
 }
 
+/// The sender column. Same rule as `ListName`: on the accent-colored
+/// keyboard selection the nick drops its own color.
+private struct SenderNick: View {
+    let name: String
+    let color: Color
+    let size: Double
+    @Environment(\.backgroundProminence) private var prominence
+
+    var body: some View {
+        Text(name)
+            .font(.system(size: size, weight: .semibold, design: .monospaced))
+            .foregroundStyle(prominence == .increased ? Color.primary : color)
+            .lineLimit(2)
+            .multilineTextAlignment(.trailing)
+    }
+}
+
+/// One emoji under a message: how many gave it, who, and whether I did.
+struct ReactionChip: Equatable {
+    let emoji: String
+    let count: Int
+    let mine: Bool
+    /// "You, Ann Lee"
+    let names: String
+
+    @MainActor static func chips(for message: Message, in state: AppState) -> [ReactionChip] {
+        guard let reactions = message.reactions, !reactions.isEmpty else { return [] }
+        let own = state.ownReactorJIDs(in: message.chat_jid)
+        return Dictionary(grouping: reactions, by: \.emoji)
+            .map { emoji, given in
+                let mine = given.contains { own.contains($0.reactor_jid) }
+                let others = given.filter { !own.contains($0.reactor_jid) }.map { state.nameFor($0.reactor_jid) }
+                return ReactionChip(emoji: emoji, count: given.count, mine: mine,
+                                    names: NameList.text((mine ? ["You"] : []) + others.sorted()))
+            }
+            .sorted { ($0.count, $1.emoji) > ($1.count, $0.emoji) }
+    }
+}
+
+/// Click adds the same reaction, or takes the own one back.
+private struct ReactionChipView: View {
+    let chip: ReactionChip
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(chip.count > 1 ? "\(chip.emoji) \(chip.count)" : chip.emoji)
+                .font(.system(size: 12, weight: chip.mine ? .bold : .regular, design: .monospaced))
+                .padding(.horizontal, 7).padding(.vertical, 1)
+                .background(Capsule().fill(chip.mine ? Color.accentColor.opacity(0.28) : Color.primary.opacity(0.08)))
+                .overlay(Capsule().strokeBorder(chip.mine ? Color.accentColor.opacity(0.8) : .clear))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("\(chip.names) · click to \(chip.mine ? "remove yours" : "add yours")")
+        .accessibilityLabel("\(chip.emoji), \(chip.names)")
+        .accessibilityHint(chip.mine ? "Removes your reaction" : "Adds your reaction")
+    }
+}
+
 /// Rendered inside MessageBubble's Equatable gate: the decoded image and the
 /// busy flag arrive as values, AppState only as an action target.
 struct MediaBubble: View {
+    static let pictureBox = CGSize(width: 220, height: 200)
+
     let message: Message
     let media: MessageMedia
     let image: NSImage?
     let busy: Bool
+    let missing: Bool
+    let fontSize: Double
     let actions: AppState
 
-    private var isVisualMedia: Bool {
-        media.kind == "image" || media.kind == "sticker"
+    private var isPicture: Bool { media.kind == "image" || media.kind == "sticker" }
+
+    private var pictureSize: CGSize {
+        // Undeclared size: take it from the pixels once they are here.
+        let declared = (media.width ?? 0) > 0 && (media.height ?? 0) > 0
+        return MediaText.fittedSize(width: declared ? media.width : image.map { Int($0.size.width) },
+                                    height: declared ? media.height : image.map { Int($0.size.height) },
+                                    in: Self.pictureBox)
     }
 
     var body: some View {
-        Group {
-            // Stickers behave exactly like images: tap-to-load, decoded
-            // preview in the bubble, tap for full view (animated stickers
-            // show their first frame).
-            if isVisualMedia, let img = image {
-                Image(nsImage: img)
-                    .resizable()
-                    .interpolation(.none)
-                    .scaledToFit()
-                    .frame(maxWidth: 220, maxHeight: 200)
-                    .clipShape(RoundedRectangle(cornerRadius: 2))
-                    .contentShape(Rectangle())
-                    .onTapGesture { Task { await actions.openPreview(message) } }
-                    .help("Click to preview")
-            } else if media.state == "downloaded" {
-                // Non-image media: open with the system default handler.
-                Button {
-                    openExternally()
-                } label: {
-                    Label(openLabel, systemImage: openIcon)
-                }
-            } else if busy {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Downloading…").font(.callout).foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 10)
-            } else if media.state == "failed" {
-                Button { Task { await retry() } } label: {
-                    Label("Download failed — retry", systemImage: "arrow.clockwise")
-                }
-            } else {
-                Button { Task { await actions.ensureMedia(message) } } label: {
-                    Label("\(media.kind.capitalized) · \(ByteCountFormatter.string(fromByteCount: media.size, countStyle: .file)) — tap to load",
-                          systemImage: icon)
-                }
+        if isPicture, let image {
+            picture(image)
+        } else if busy {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Downloading \(title)…")
+                    .font(.system(size: fontSize - 1, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 5)
+        } else if isPicture, media.state == "downloaded", !missing {
+            // Already on this Mac: shown without asking. The space is
+            // reserved, so nothing below moves when it arrives.
+            RoundedRectangle(cornerRadius: 4)
+                .fill(Color.primary.opacity(0.06))
+                .frame(width: pictureSize.width, height: pictureSize.height)
+                .task(id: message.id) { await actions.showLocalPreview(message) }
+                .accessibilityLabel("\(title), loading")
+        } else if isPicture {
+            fileButton(detail: detail, icon: icon, trailing: failed ? "arrow.clockwise" : "arrow.down.circle",
+                       help: failed ? "The download failed. Click to try again." : "Click to show it here") {
+                await actions.ensureMedia(message)
+            }
+        } else {
+            fileButton(detail: detail, icon: icon, trailing: failed ? "arrow.clockwise" : "square.and.arrow.down",
+                       help: failed ? "The download failed. Click to try again." : "Click to save it to this Mac…") {
+                await actions.saveMediaToDisk(message)
             }
         }
+    }
+
+    private func picture(_ image: NSImage) -> some View {
+        Image(nsImage: image)
+            .resizable()
+            // Stickers are drawn art; smoothing a photo is what it needs.
+            .interpolation(media.kind == "sticker" ? .none : .medium)
+            .scaledToFit()
+            .frame(width: pictureSize.width, height: pictureSize.height)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+            .onTapGesture { Task { await actions.openPreview(message) } }
+            .help("Click to enlarge")
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(.isButton)
+    }
+
+    private func fileButton(detail: String, icon: String, trailing: String, help: String,
+                            action: @escaping () async -> Void) -> some View {
+        Button {
+            Task { await action() }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon).foregroundStyle(.secondary)
+                Text(title)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(detail)
+                    .foregroundStyle(failed ? Color.orange : .secondary)
+                    .fixedSize()
+                Image(systemName: trailing).foregroundStyle(Color.accentColor)
+            }
+            .font(.system(size: fontSize - 1, design: .monospaced))
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: 420, alignment: .leading)
+        .help(help)
+        .accessibilityLabel("\(title), \(detail)")
+        .accessibilityHint(help)
+    }
+
+    private var failed: Bool { media.state == "failed" }
+
+    private var title: String { MediaText.label(kind: media.kind, filename: media.filename) }
+
+    private var detail: String {
+        if failed { return "download failed" }
+        return [MediaText.duration(milliseconds: media.duration_ms), MediaText.size(media.size)]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private var icon: String {
         switch media.kind {
-        case "image": "photo"
-        case "sticker": "rectangle.on.rectangle"
-        case "video": "film"
-        case "audio": "waveform"
-        case "document": "doc"
-        default: "doc"
+        case "image": return "photo"
+        case "sticker": return "face.smiling"
+        case "video": return "film"
+        case "audio": return "waveform"
+        default: return "doc"
         }
-    }
-
-    private var openIcon: String {
-        media.kind == "audio" ? "waveform" : icon
-    }
-
-    private var openLabel: String {
-        let name = media.filename?.isEmpty == false ? media.filename! : "\(media.kind.capitalized)"
-        return "\(name) · \(ByteCountFormatter.string(fromByteCount: media.size, countStyle: .file))"
-    }
-
-
-
-    private func openExternally() {
-        // Non-image media: ask where to save (WhatsApp-Desktop-style save
-        // dialog), write, then reveal the file in Finder.
-        Task {
-            if isVisualMedia {
-                await actions.ensureMedia(message)
-                return
-            }
-            await actions.saveMediaToDisk(message)
-        }
-    }
-
-    private func retry() async {
-        // failed → core treats any non-downloaded as fetchable
-        await actions.ensureMedia(message)
     }
 }
 
-/// mIRC-style member panel: group participants sorted A→Z by name, tap a
-/// nick to drop an @mention into the composer. Right-click → View Profile
-/// replaces the panel with the full profile; closing it restores the list.
-struct MemberPanel: View {
+enum GroupRole {
+    static func label(_ role: String?) -> String? {
+        switch role {
+        case "superadmin": return "owner"
+        case "admin": return "admin"
+        default: return nil
+        }
+    }
+}
+
+/// The panel beside a transcript. In a group: its members A→Z, mIRC-style; a
+/// click drops an @mention into the composer, right-click ▸ View Profile
+/// replaces the list until the profile is closed. In a direct chat: the
+/// contact's profile.
+struct SidePanel: View {
     let chatJID: String
+    /// Hides the panel: closing a direct chat's profile leaves nothing in it.
+    let onClose: () -> Void
     @EnvironmentObject var state: AppState
     @State private var profile: APIClient.UserProfile?
     /// Number of the latest profile request; slower ones are dropped.
     @State private var profileLoads = 0
+    /// Sorted once per roster or name change. Sorting in `body` repeated it
+    /// on every AppState change, for groups of up to a thousand people.
+    @State private var members: [APIClient.GroupMember] = []
+    @State private var query = ""
+
+    /// A filter field is worth its space once the list needs scrolling.
+    private static let filterThreshold = 20
+
+    private var isGroup: Bool { chatJID.hasSuffix("@g.us") }
 
     private func label(_ m: APIClient.GroupMember) -> String {
         state.mentionLabel(for: m.jid, fallback: m.display_name)
     }
 
-    private var sortedMembers: [APIClient.GroupMember] {
-        let members = state.chatMembers[chatJID] ?? []
-        return members.sorted {
-            label($0).localizedStandardCompare(label($1)) == .orderedAscending
-        }
-    }
-
     var body: some View {
         Group {
             if let profile {
-                ProfileView(profile: profile, chatJID: chatJID) { self.profile = nil }
-            } else {
+                ProfileView(profile: profile, chatJID: chatJID) {
+                    if isGroup { self.profile = nil } else { onClose() }
+                }
+            } else if isGroup {
                 memberList
+            } else {
+                DelayedView { ProgressView().controlSize(.small) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onChange(of: chatJID) { _, _ in profile = nil }
-        // `initial`: a nick tap with the panel hidden creates this view with
-        // the request already set — there is no change to observe.
+        .onAppear {
+            if !isGroup && state.profileRequest == nil { loadProfile(chatJID, role: nil) }
+        }
+        .onChange(of: chatJID) { _, _ in
+            profile = nil
+            query = ""
+        }
+        // `initial`: a nick click with the panel hidden creates this view
+        // with the request already set — there is no change to observe.
         .onChange(of: state.profileRequest, initial: true) { _, req in
             guard let req, req.chatJID == chatJID else { return }
             state.profileRequest = nil // consume
             loadProfile(req.jid, role: nil)
         }
+        .onChange(of: state.chatMembers[chatJID], initial: true) { _, _ in sortMembers() }
+        .onChange(of: state.contactNamesVersion) { _, _ in sortMembers() }
+    }
+
+    private func sortMembers() {
+        members = (state.chatMembers[chatJID] ?? [])
+            .map { (label: label($0), member: $0) }
+            .sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+            .map(\.member)
+    }
+
+    private var shownMembers: [APIClient.GroupMember] {
+        let wanted = query.trimmingCharacters(in: .whitespaces)
+        guard !wanted.isEmpty else { return members }
+        return members.filter { label($0).localizedStandardContains(wanted) }
     }
 
     private var memberList: some View {
-        List(sortedMembers) { m in
-            memberRow(m)
-        }
-        .listStyle(.plain)
-        .overlay {
-            if sortedMembers.isEmpty {
-                ProgressView().padding(.top, 24)
+        VStack(spacing: 0) {
+            HStack {
+                Text(members.isEmpty ? "Members" : "Members · \(members.count)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
             }
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            if members.count > Self.filterThreshold {
+                TextField("Filter members", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .padding(.horizontal, 10).padding(.bottom, 6)
+            }
+            Divider()
+            List(shownMembers) { memberRow($0) }
+                .listStyle(.plain)
+                .overlay { memberPlaceholder }
+        }
+    }
+
+    @ViewBuilder
+    private var memberPlaceholder: some View {
+        if members.isEmpty {
+            if state.failedMembers.contains(chatJID) {
+                VStack(spacing: 8) {
+                    Text("Couldn't load the members")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("Try Again") { Task { await state.loadMembers(for: chatJID) } }
+                }
+                .padding(12)
+            } else {
+                DelayedView { ProgressView().controlSize(.small) }
+            }
+        } else if shownMembers.isEmpty {
+            Text("Nobody named “\(query)”")
+                .font(.callout).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(12)
         }
     }
 
@@ -1693,7 +2000,7 @@ struct MemberPanel: View {
         profileLoads += 1
         let load = profileLoads
         Task { @MainActor in
-            var p = try? await state.apiClient?.profile(jid: jid, group: chat)
+            var p = try? await state.apiClient?.profile(jid: jid, group: isGroup ? chat : nil)
             if p == nil {
                 // Network/profile fetch failed: fall back to what we know
                 // locally so the panel still opens instead of doing nothing.
@@ -1728,22 +2035,23 @@ struct MemberPanel: View {
         } label: {
             HStack(spacing: 4) {
                 Text(label(m))
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(IRCPalette.nickColor(state.nickColorKey(for: m.jid)))
                     .lineLimit(1)
-                if m.role == "admin" || m.role == "superadmin" {
-                    Text("@")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                Spacer(minLength: 2)
+                if let role = GroupRole.label(m.role) {
+                    Text(role)
+                        .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.orange)
+                        .fixedSize()
                 }
-                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Click to mention · right-click for profile")
+        .help("\(label(m)): click to mention, right-click for the profile")
         .contextMenu {
             Button("View Profile") { loadProfile(m.jid, role: m.role) }
             Button("Mention @\(label(m))") {
@@ -1768,6 +2076,8 @@ struct ProfileView: View {
     @EnvironmentObject var state: AppState
     @State private var photoPreview: URL?
 
+    private var isGroup: Bool { chatJID.hasSuffix("@g.us") }
+
     private var displayName: String {
         [profile.full_name, profile.push_name, profile.business_name]
             .compactMap { $0 }.first { !$0.isEmpty } ?? AppState.prettyJID(profile.jid)
@@ -1789,7 +2099,7 @@ struct ProfileView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Profile")
+                Text(isGroup ? "Profile" : "Contact info")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1797,7 +2107,7 @@ struct ProfileView: View {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Back to members")
+                .help(isGroup ? "Back to members" : "Hide contact info")
                 .accessibilityLabel("Close profile")
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
@@ -1813,12 +2123,12 @@ struct ProfileView: View {
                     Text(displayName)
                         .font(.system(size: 14, weight: .bold, design: .monospaced))
                         .foregroundStyle(IRCPalette.nickColor(state.nickColorKey(for: profile.jid)))
+                        .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity)
 
-                    if profile.role == "admin" || profile.role == "superadmin" {
-                        Label("Group \(profile.role == "superadmin" ? "owner" : "admin")",
-                              systemImage: "crown")
-                            .font(.system(size: 10, design: .monospaced))
+                    if let role = GroupRole.label(profile.role) {
+                        Label("Group \(role)", systemImage: "crown")
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.orange)
                             .frame(maxWidth: .infinity)
                     }
@@ -1833,31 +2143,33 @@ struct ProfileView: View {
                         field("LID", lid)
                     }
 
-                    Divider().padding(.vertical, 4)
+                    if isGroup {
+                        Divider().padding(.vertical, 4)
 
-                    VStack(spacing: 6) {
-                        Button {
-                            mentionActions.fromProfile(
-                                memberJID: profile.jid,
-                                label: displayName,
-                                groupChatJID: chatJID
-                            )
-                        } label: {
-                            Label("Mention", systemImage: "at")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            Task {
-                                state.sidebarTab = .chats
-                                await state.open(profile.jid, source: .mouse)
+                        VStack(spacing: 6) {
+                            Button {
+                                mentionActions.fromProfile(
+                                    memberJID: profile.jid,
+                                    label: displayName,
+                                    groupChatJID: chatJID
+                                )
+                            } label: {
+                                Label("Mention", systemImage: "at")
+                                    .frame(maxWidth: .infinity)
                             }
-                        } label: {
-                            Label("Message", systemImage: "paperplane")
-                                .frame(maxWidth: .infinity)
+                            .buttonStyle(.bordered)
+
+                            Button {
+                                Task {
+                                    state.sidebarTab = .chats
+                                    await state.open(profile.jid, source: .mouse)
+                                }
+                            } label: {
+                                Label("Message", systemImage: "paperplane")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1887,7 +2199,9 @@ struct ProfileView: View {
                 .overlay(Circle().strokeBorder(.quaternary))
                 .contentShape(Circle())
                 .onTapGesture { photoPreview = url }
-                .help("Click to preview")
+                .help("Click to enlarge")
+                .accessibilityLabel("Profile photo")
+                .accessibilityAddTraits(.isButton)
             } else {
                 initialAvatar
             }
@@ -1906,6 +2220,7 @@ struct ProfileView: View {
                 .font(.system(size: 34, weight: .bold, design: .monospaced))
         }
         .frame(width: 96, height: 96)
+        .accessibilityHidden(true) // decorative: the name is right below
     }
 
     /// Full-size photo preview (the 96 pt avatar is a downscaled render).
@@ -1917,10 +2232,18 @@ struct ProfileView: View {
         var body: some View {
             VStack(spacing: 12) {
                 if let url {
-                    AsyncImage(url: url) { image in
-                        image.resizable().interpolation(.medium).scaledToFit()
-                    } placeholder: {
-                        ProgressView().frame(width: 200, height: 200)
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image.resizable().interpolation(.medium).scaledToFit()
+                        case .failure:
+                            // Photo links expire (R4).
+                            Text("Couldn't load the photo")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 240, height: 240)
+                        default:
+                            ProgressView().frame(width: 240, height: 240)
+                        }
                     }
                     .frame(maxWidth: 560, maxHeight: 560)
                 }
@@ -1941,11 +2264,11 @@ struct ProfileView: View {
 
     private func field(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(title.uppercased())
-                .font(.system(size: 9, design: .monospaced))
+            Text(title)
+                .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 12, design: .monospaced))
                 .textSelection(.enabled)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1956,6 +2279,11 @@ struct ProfileView: View {
 struct ImagePreviewSheet: View {
     @EnvironmentObject var state: AppState
 
+    /// Who and when: the sheet covers the message it came from.
+    private func caption(_ message: Message) -> String {
+        "\(message.from_me ? "You" : state.nameFor(message.sender_jid)), \(DisplayDate.full(message.timestamp))"
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             if let preview = state.previewImage {
@@ -1965,17 +2293,17 @@ struct ImagePreviewSheet: View {
                     .scaledToFit()
                     .frame(maxWidth: 900, maxHeight: 640)
                 HStack {
-                    Text(preview.message.media?.filename ?? "image")
+                    Text(caption(preview.message))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Spacer()
                     Button {
                         Task { await state.saveMediaToDisk(preview.message) }
                     } label: {
-                        Image(systemName: "square.and.arrow.down")
+                        Label("Save…", systemImage: "square.and.arrow.down")
                     }
-                    .help("Save image to disk")
-                    .accessibilityLabel("Save image")
+                    .help("Save the picture to this Mac")
                     Button("Close") { state.previewImage = nil }
                         .keyboardShortcut(.cancelAction)
                 }

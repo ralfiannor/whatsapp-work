@@ -188,21 +188,31 @@ enum MessageTextRenderer {
 
 // MARK: - mIRC-style line rendering
 
-/// Stable nick color from a JID — mIRC's per-user palette behavior.
+/// Stable nick color from a JID — mIRC's per-user palette behavior, in tints
+/// that stay readable on this app's dark surfaces: at least 4.5:1 on the
+/// transcript and on the lighter sidebar (`IRCPaletteTests`).
 enum IRCPalette {
+    typealias RGB = (red: Double, green: Double, blue: Double)
+
+    static let nicks: [RGB] = [
+        (0.98, 0.56, 0.53), // coral
+        (0.50, 0.72, 0.98), // sky
+        (0.49, 0.80, 0.51), // green
+        (0.82, 0.73, 0.45), // sand
+        (0.76, 0.65, 0.98), // violet
+        (0.36, 0.80, 0.80), // teal
+        (0.96, 0.58, 0.77), // pink
+        (0.68, 0.74, 0.82), // steel
+    ]
+    /// The account's own nick, and mentions of it.
+    static let own: RGB = (0.98, 0.68, 0.20)
+
+    private static let palette = nicks.map(color)
+    static let ownColor = color(own)
+
+    private static func color(_ rgb: RGB) -> Color { Color(red: rgb.red, green: rgb.green, blue: rgb.blue) }
+
     static func nickColor(_ jid: String) -> Color {
-        // Classic mIRC 16-color set, thinned to entries readable on both
-        // light and dark backgrounds.
-        let palette: [Color] = [
-            Color(red: 0.75, green: 0.20, blue: 0.20), // red
-            Color(red: 0.20, green: 0.45, blue: 0.75), // blue
-            Color(red: 0.20, green: 0.55, blue: 0.30), // green
-            Color(red: 0.70, green: 0.45, blue: 0.10), // brown/orange
-            Color(red: 0.55, green: 0.30, blue: 0.70), // purple
-            Color(red: 0.15, green: 0.55, blue: 0.60), // teal
-            Color(red: 0.75, green: 0.35, blue: 0.55), // pink
-            Color(red: 0.45, green: 0.45, blue: 0.50), // slate
-        ]
         var h: UInt64 = 5381
         for b in jid.utf8 {
             h = (h << 5) &+ h &+ UInt64(b)
@@ -229,15 +239,6 @@ struct IRCLineText: View {
 
     private static var cache: [String: AttributedString] = [:]
     private static let cacheLimit = 800
-    private static let tsFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f
-    }()
-
-    static func timeString(_ ts: Int64) -> String {
-        tsFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
-    }
 
     var body: some View {
         Text(attributed)
@@ -249,9 +250,9 @@ struct IRCLineText: View {
     private var attributed: AttributedString {
         // kind/raw_kind: a placeholder row upgrades in place (same id, often
         // still empty text) when its content arrives, and its label must not
-        // outlive the upgrade. v12: marker rules, mention pairing and
-        // document captions changed.
-        let key = "v12|\(fontSize)|\(ownUserPart)|\(message.forwarded ?? false)|\(message.id)|\(message.kind)|\(message.raw_kind ?? "")|\(message.text ?? "")|\(message.edited_ts ?? 0)|\(message.revoked ? 1 : 0)|\(message.reactions?.count ?? 0)|\(message.receipt_status ?? "")|\(namesVersion)"
+        // outlive the upgrade. v13: star and done marks moved into the line,
+        // receipt marks no longer wrap on their own.
+        let key = "v13|\(message.starred ?? false)|\(message.done ?? false)|\(fontSize)|\(ownUserPart)|\(message.forwarded ?? false)|\(message.id)|\(message.kind)|\(message.raw_kind ?? "")|\(message.text ?? "")|\(message.edited_ts ?? 0)|\(message.revoked ? 1 : 0)|\(message.reactions?.count ?? 0)|\(message.receipt_status ?? "")|\(namesVersion)"
         if let hit = Self.cache[key] {
             return hit
         }
@@ -383,7 +384,7 @@ struct IRCLineText: View {
             let token = String(text[r])
             var run = AttributedString(token)
             let isOwn = ownPart != "" && token == "@" + ownPart
-            run.foregroundColor = isOwn ? Color(red: 0.95, green: 0.65, blue: 0.10) : mentionColor
+            run.foregroundColor = isOwn ? IRCPalette.ownColor : mentionColor
             run.font = .system(size: fontSize, weight: .bold, design: .monospaced)
             out += run
             cursor = r.upperBound.utf16Offset(in: text)
@@ -433,8 +434,10 @@ struct IRCLineText: View {
             out += run
         }
 
-        // suffixes: edited, revoked — inline tail. Receipts render inline
-        // too, except failed, which gets its own actionable line in the row.
+        // suffixes: edited, revoked, star, done — inline tail, so a marked
+        // row stays as tall as an unmarked one and its text stays level with
+        // the nick. Receipts render inline too, except failed, which gets
+        // its own actionable line in the row.
         var suffix = ""
         if message.revoked {
             suffix += "  «deleted»"
@@ -447,10 +450,37 @@ struct IRCLineText: View {
             run.font = .system(size: fontSize - 1.5, design: .monospaced)
             out += run
         }
+        if message.starred == true {
+            out += markRun("★", color: starColor, fontSize: fontSize)
+        }
+        if message.done == true {
+            out += markRun("✓ done", color: doneColor, fontSize: fontSize)
+        }
         if message.from_me, message.receipt_status != "failed" {
             out += receiptRun(message, fontSize: fontSize)
         }
         return out
+    }
+
+    /// A tail mark. No-break spaces: a mark that did not fit used to wrap
+    /// alone onto a line of its own.
+    private static func markRun(_ mark: String, color: Color, fontSize: Double) -> AttributedString {
+        var run = AttributedString("\u{00A0}\u{00A0}" + mark.replacingOccurrences(of: " ", with: "\u{00A0}"))
+        run.foregroundColor = color
+        run.font = .system(size: fontSize - 1.5, weight: .semibold, design: .monospaced)
+        return run
+    }
+
+    /// True when the message has words of its own (a caption included). A
+    /// bare photo or voice message has none, and its line would be a gap.
+    static func hasText(_ m: Message) -> Bool {
+        m.revoked || MessageTextRenderer.placeholderLabel(m) != nil || !bodyText(m).isEmpty
+    }
+
+    /// True when a message without words still has marks to show.
+    static func hasMarks(_ m: Message) -> Bool {
+        m.starred == true || m.done == true || m.forwarded == true
+            || (m.from_me && m.receipt_status != "failed")
     }
 
     /// WhatsApp-familiar marks: ✓ sent · ✓✓ delivered · accent ✓✓ read.
@@ -462,7 +492,7 @@ struct IRCLineText: View {
         case "pending": mark = "…"
         default: mark = "✓" // sent
         }
-        var run = AttributedString("  " + mark)
+        var run = AttributedString("\u{00A0}\u{00A0}" + mark)
         run.foregroundColor = m.receipt_status == "read" ? readColor : Color.secondary
         run.font = .system(size: fontSize - 1.5, design: .monospaced)
         return run
@@ -483,6 +513,8 @@ struct IRCLineText: View {
         }
     }
 
+    private static let starColor = Color(red: 0.98, green: 0.80, blue: 0.25)
+    private static let doneColor = Color(red: 0.45, green: 0.82, blue: 0.50)
     private static let linkColor = Color(red: 0.35, green: 0.65, blue: 0.95)
     private static let mentionColor = Color(red: 0.35, green: 0.65, blue: 0.95)
     private static let readColor = Color(red: 0.35, green: 0.65, blue: 0.95)

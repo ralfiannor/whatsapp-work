@@ -55,11 +55,25 @@ final class AppState: ObservableObject {
     /// and merged. TranscriptView uses it to avoid treating cached rows that
     /// appeared before the request completed as a successful chat switch.
     @Published private(set) var selectedMessagePageRenderVersion: UInt64 = 0
+    /// Chats whose first message page failed to load: their transcript says
+    /// so and offers a retry, instead of looking like an empty chat.
+    @Published private(set) var failedPages: Set<String> = []
+    /// Groups whose member list failed to load with nothing cached.
+    @Published private(set) var failedMembers: Set<String> = []
     /// Transient error/info surfacing (send failures, media errors). Rendered
     /// by RootView's bottom overlay; auto-dismisses after a few seconds.
     @Published var toast: String? {
-        didSet { scheduleToastDismiss() }
+        didSet {
+            toastAction = nil // belongs to the toast before this one
+            scheduleToastDismiss()
+        }
     }
+    /// A button inside the current toast (Undo).
+    struct ToastAction {
+        let title: String
+        let perform: @MainActor () -> Void
+    }
+    @Published private(set) var toastAction: ToastAction?
     /// Where "new" began when the chat was acknowledged, retained for this
     /// session after markRead zeroes the live counter. rowID is nil while the
     /// first unread row is older than the bounded window; each older-page
@@ -83,6 +97,7 @@ final class AppState: ObservableObject {
     @Published var mediaBusy: Set<Int64> = []
     @Published private var replyStore = ChatReplyStore()
     @Published var searchOpen = false
+    @Published var shortcutsOpen = false
     /// Log Out wipes the whole local history and media cache: every entry
     /// point asks first (RootView presents the confirmation).
     @Published var confirmingLogout = false
@@ -318,15 +333,26 @@ final class AppState: ObservableObject {
     /// Toast auto-dismiss, restarted on every write; `toast = nil` re-enters
     /// didSet but the nil guard stops the loop there. 4 s minimum, longer
     /// for long error text (~15 chars/s reading pace, capped at 10 s).
-    private func scheduleToastDismiss() {
+    private func scheduleToastDismiss(atLeast minimum: Double = 4) {
         toastDismissTask?.cancel()
         guard let toast else { return }
-        let seconds = min(10, max(4, Double(toast.count) / 15))
+        let seconds = min(10, max(minimum, Double(toast.count) / 15))
         toastDismissTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
             self?.toast = nil
         }
+    }
+
+    /// Confirms an action that can be taken back. Stays longer than a plain
+    /// confirmation: there is something to read and something to decide.
+    private func showToast(_ text: String, undo: @escaping @MainActor () async -> Void) {
+        toast = text
+        toastAction = ToastAction(title: "Undo") { [weak self] in
+            self?.toast = nil
+            Task { await undo() }
+        }
+        scheduleToastDismiss(atLeast: 8)
     }
 
     private func connectIfNeeded() {
@@ -1230,8 +1256,14 @@ final class AppState: ObservableObject {
     }
 
     /// Best known row of a chat, including one the active filter hides.
-    private func chatRecord(_ jid: String) -> Chat? {
+    func chatRecord(_ jid: String) -> Chat? {
         chats.first(where: { $0.jid == jid }) ?? serverChats[jid]
+    }
+
+    /// A chat's name wherever it is shown, never a raw identifier.
+    func chatTitle(_ jid: String) -> String {
+        if let name = chatRecord(jid)?.display_name, !name.isEmpty { return name }
+        return jid.hasSuffix("@g.us") ? "Group" : nameFor(jid)
     }
 
     /// One-line text of a message for the chat list and notifications. An
@@ -1239,7 +1271,7 @@ final class AppState: ObservableObject {
     private func previewText(for m: Message) -> String {
         if let text = m.text, !text.isEmpty { return text }
         if let label = MessageTextRenderer.placeholderLabel(m) { return label }
-        return m.media?.kind.capitalized ?? ""
+        return m.media.map { MediaText.label(kind: $0.kind, filename: $0.filename) } ?? ""
     }
 
     /// Stand-in for a chat the core has not described yet.
@@ -1381,6 +1413,10 @@ final class AppState: ObservableObject {
         // not on the first /contacts load.
         contactNamesVersion += 1
         previewImage = nil
+        failedPages = []
+        failedMembers = []
+        missingLocalMedia = []
+        toastAction = nil // an Undo of the account that is gone
         pendingAttachments = []
         mentionTargets = [:]
         chatsNextCursor = nil
@@ -1863,6 +1899,12 @@ final class AppState: ObservableObject {
         await loadPreview(request)
     }
 
+    /// "Try Again" on a transcript whose first page failed.
+    func retryTranscript(_ chat: String) async {
+        failedPages.remove(chat)
+        await previewChat(chat)
+    }
+
     /// The List binding owns selection changes. Its observer only asks for a
     /// page for the still-selected chat, so delayed selection work cannot
     /// overwrite a newer selection or discard an explicit anchor.
@@ -1916,6 +1958,7 @@ final class AppState: ObservableObject {
                 return
             }
             mergeMessages(res.messages, into: request.chatJID)
+            if failedPages.contains(request.chatJID) { failedPages.remove(request.chatJID) }
             performanceSignposts.endMessagePage(page, outcome: .completed)
             // Resolve ownership after the await. The coordinator can reuse a
             // claimed A request across A→B→A while selection creates a fresh
@@ -1935,6 +1978,7 @@ final class AppState: ObservableObject {
                 finishChatSwitchFetch(requestMeasurement, outcome: .cancelled)
                 return
             }
+            if (messagesByChat[request.chatJID] ?? []).isEmpty { failedPages.insert(request.chatJID) }
             let currentMeasurement = activeChatSwitchMeasurement.flatMap {
                 $0.chatKey == request.chatJID ? $0 : nil
             }
@@ -2017,6 +2061,33 @@ final class AppState: ObservableObject {
         composerFieldFocused = false
         sidebarTab = .chats
         notesOpen = true
+    }
+
+    /// Next/previous row of the chat list, for browsing: it does not mark
+    /// anything read. The Notes row sits above the first chat.
+    @discardableResult
+    func selectAdjacentChat(_ delta: Int) -> Bool {
+        guard !chats.isEmpty else { return false }
+        let current = notesOpen ? -1 : selectedChat.flatMap { jid in
+            chats.firstIndex(where: { $0.jid == jid })
+        }
+        let next: Int
+        switch current {
+        case let index?: next = min(max(index + delta, -1), chats.count - 1)
+        case nil: next = delta > 0 ? 0 : chats.count - 1
+        }
+        sidebarTab = .chats
+        guard next >= 0 else {
+            openNotes()
+            return true
+        }
+        // At the end of the list nothing changes, and a leftover mark would
+        // swallow the next click's read.
+        if selectedChat != chats[next].jid {
+            markSelectionBrowsing()
+            selectedChat = chats[next].jid
+        }
+        return true
     }
 
     func showInbox() {
@@ -2121,11 +2192,15 @@ final class AppState: ObservableObject {
     /// once per 10 minutes per group.
     func loadMembers(for chatJID: String) async {
         guard chatJID.hasSuffix("@g.us"), let api, let captured = runtimeClient else { return }
-        if let members = try? await api.groupMembers(chat: chatJID) {
-            guard isCurrentRefreshClient(captured) else { return }
-            chatMembers[chatJID] = members
-            chatMembersFetchedAt[chatJID] = Date()
+        let members = try? await api.groupMembers(chat: chatJID)
+        guard isCurrentRefreshClient(captured) else { return }
+        guard let members else {
+            if chatMembers[chatJID] == nil { failedMembers.insert(chatJID) }
+            return
         }
+        if failedMembers.contains(chatJID) { failedMembers.remove(chatJID) }
+        chatMembers[chatJID] = members
+        chatMembersFetchedAt[chatJID] = Date()
     }
 
     /// Members of a group chat for autocomplete; empty for direct chats.
@@ -2246,9 +2321,8 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Nick tap: route a profile request to the chat's member panel.
+    /// Nick tap: route a profile request to the chat's side panel.
     func openProfileRequest(for jid: String, in chatJID: String) {
-        guard chatJID.hasSuffix("@g.us") else { return }
         profileRequest = ProfileRequest(chatJID: chatJID, jid: jid)
     }
 
@@ -2436,7 +2510,7 @@ final class AppState: ObservableObject {
             text: text,
             reply_to_id: reply?.message_id,
             reply_to_sender: reply?.sender_jid,
-            quoted_text: reply.map { $0.text ?? $0.media?.kind.capitalized ?? "" },
+            quoted_text: reply.map(previewText(for:)),
             has_mention: false,
             receipt_status: "pending",
             revoked: false,
@@ -2656,7 +2730,13 @@ final class AppState: ObservableObject {
         guard let captured = runtimeClient else { return }
 
         guard let client = apiClient,
-              let data = await mediaBytes(of: message, client: client, captured: captured) else { return }
+              let data = await mediaBytes(of: message, client: client, captured: captured) else {
+            if isCurrentRefreshClient(captured) {
+                toast = "Couldn't load the \(message.media?.kind == "sticker" ? "sticker" : "photo"). "
+                    + "It may no longer be on WhatsApp's servers."
+            }
+            return
+        }
         let decode = Task.detached(priority: .userInitiated) {
             Self.downsampledImage(data: data, maxPixel: 480)
         }
@@ -2664,10 +2744,56 @@ final class AppState: ObservableObject {
             // A logout/restart mid-download must not write this session's
             // image bytes into the replacement session's caches.
             guard isCurrentRefreshClient(captured) else { return }
-            mediaImages[message.id] = decoded.image
-            mediaImageBytes[message.id] = decoded.bytes
-            trimMediaImages(maxBytes: Self.mediaCacheByteBudget, keeping: message.id)
+            storeMediaImage(decoded, for: message.id)
+            if missingLocalMedia.contains(message.id) { missingLocalMedia.remove(message.id) }
         }
+    }
+
+    /// Preview of a picture this Mac already has, shown without a click. It
+    /// never asks WhatsApp: a file evicted from the core's cache goes back to
+    /// the click-to-load button. One at a time, and a row that scrolled away
+    /// gives up its turn — opening a photo-heavy chat must not decode a
+    /// screenful of images at once.
+    func showLocalPreview(_ message: Message) async {
+        guard message.media?.state == "downloaded", mediaImages[message.id] == nil,
+              !missingLocalMedia.contains(message.id) else { return }
+        let previous = localPreviewTail
+        let load = Task { [weak self] in
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await self?.loadLocalPreview(message)
+        }
+        localPreviewTail = load
+        await withTaskCancellationHandler { await load.value } onCancel: { load.cancel() }
+    }
+
+    private var localPreviewTail: Task<Void, Never>?
+    /// "downloaded" rows whose file turned out to be gone.
+    @Published private(set) var missingLocalMedia: Set<Int64> = []
+
+    private func loadLocalPreview(_ message: Message) async {
+        guard let client = apiClient, let captured = runtimeClient, selectedChat == message.chat_jid,
+              mediaImages[message.id] == nil, !mediaBusy.contains(message.id) else { return }
+        let data = (try? await client.mediaData(rowID: message.id))?.0
+        guard !Task.isCancelled, isCurrentRefreshClient(captured), selectedChat == message.chat_jid else { return }
+        var decoded: DecodedImage?
+        if let data {
+            decoded = await Task.detached(priority: .utility) {
+                Self.downsampledImage(data: data, maxPixel: 480)
+            }.value
+            guard isCurrentRefreshClient(captured), selectedChat == message.chat_jid else { return }
+        }
+        if let decoded {
+            storeMediaImage(decoded, for: message.id)
+        } else {
+            missingLocalMedia.insert(message.id)
+        }
+    }
+
+    private func storeMediaImage(_ decoded: DecodedImage, for rowID: Int64) {
+        mediaImages[rowID] = decoded.image
+        mediaImageBytes[rowID] = decoded.bytes
+        trimMediaImages(maxBytes: Self.mediaCacheByteBudget, keeping: rowID)
     }
 
     /// The media file of a message, fetched from WhatsApp first when this Mac
@@ -2721,10 +2847,15 @@ final class AppState: ObservableObject {
     /// to ~/Downloads), write, reveal in Finder. Shared by the non-image
     /// bubble action and the image-preview Save button.
     func saveMediaToDisk(_ message: Message) async {
-        guard let client = apiClient, let captured = runtimeClient,
-              let media = message.media,
-              let data = await mediaBytes(of: message, client: client, captured: captured) else {
-            toast = "Media fetch failed"
+        guard let media = message.media, !mediaBusy.contains(message.id) else { return }
+        mediaBusy.insert(message.id)
+        var data: Data?
+        if let client = apiClient, let captured = runtimeClient {
+            data = await mediaBytes(of: message, client: client, captured: captured)
+        }
+        mediaBusy.remove(message.id)
+        guard let data else {
+            toast = "Couldn't download the file. It may no longer be on WhatsApp's servers."
             return
         }
         guard let dest = await Self.chooseSaveDestination(
@@ -2920,10 +3051,17 @@ final class AppState: ObservableObject {
         do {
             try await api.setMessageDone(rowID: m.id, done: done)
             patchWorkState(chatJID: m.chat_jid, rowID: m.id, done: done)
-            toast = done ? "✓ Done" : "Reopened — back in the inbox"
+            if done {
+                showToast("✓ Done") { [weak self] in
+                    await self?.markDone(m, done: false)
+                    await self?.refreshInbox()
+                }
+            } else {
+                toast = "Back in the inbox"
+            }
             return true
         } catch {
-            toast = "Done failed: \(error.localizedDescription)"
+            toast = "Couldn't mark it \(done ? "done" : "not done"): \(error.localizedDescription)"
             return false
         }
     }
@@ -2935,54 +3073,92 @@ final class AppState: ObservableObject {
         do {
             try await api.setMessageStar(rowID: m.id, starred: star)
             patchWorkState(chatJID: m.chat_jid, rowID: m.id, starred: star)
-            toast = star ? "★ Starred" : "Unstarred"
+            toast = star ? "★ Starred" : "Star removed"
             return true
         } catch {
-            toast = "Star failed: \(error.localizedDescription)"
+            toast = "Couldn't \(star ? "star" : "unstar") the message: \(error.localizedDescription)"
             return false
         }
     }
 
     @discardableResult
-    func snoozeMessage(rowID: Int64, until: Int64, label: String) async -> Bool {
+    func snoozeMessage(rowID: Int64, until: Int64) async -> Bool {
         guard let api else { return false }
         do {
             try await api.setMessageSnooze(rowID: rowID, until: until)
-            toast = "Snoozed — \(label)"
+            showToast("Snoozed until \(DisplayDate.upcoming(until))") { [weak self] in
+                await self?.wakeMessage(rowID: rowID)
+            }
             return true
         } catch {
-            toast = "Snooze failed: \(error.localizedDescription)"
+            toast = "Couldn't snooze it: \(error.localizedDescription)"
             return false
+        }
+    }
+
+    private func wakeMessage(rowID: Int64) async {
+        do {
+            guard let api else { throw CoreError.notRunning }
+            try await api.setMessageSnooze(rowID: rowID, until: 0)
+            await refreshInbox()
+        } catch {
+            toast = "Couldn't undo the snooze: \(error.localizedDescription)"
         }
     }
 
     /// Conversation-level bulk actions: one Done (or Snooze) clears the
     /// whole chat's pending items — a busy group is one row to handle.
     @discardableResult
-    func markConversationDone(_ conv: InboxConversation, done: Bool = true) async -> Bool {
+    func markConversationDone(_ conv: InboxConversation) async -> Bool {
         guard let api else { return false }
+        let started = Int64(Date().timeIntervalSince1970)
         do {
-            try await api.setChatDone(jid: conv.chat_jid, done: done)
-            toast = done ? "✓ \(conversationLabel(conv)) — \(conv.count) item\(conv.count == 1 ? "" : "s") done"
-                         : "Reopened \(conversationLabel(conv))"
+            try await api.setChatDone(jid: conv.chat_jid, done: true)
+            showToast("✓ \(conversationLabel(conv)): \(conv.count) item\(conv.count == 1 ? "" : "s") done") { [weak self] in
+                await self?.reopenConversation(conv.chat_jid, since: started)
+            }
             await refreshInbox()
             return true
         } catch {
-            toast = "Done failed: \(error.localizedDescription)"
+            toast = "Couldn't mark it done: \(error.localizedDescription)"
             return false
         }
     }
 
+    /// Takes back one Done. Items finished earlier in that chat stay done.
+    private func reopenConversation(_ jid: String, since: Int64) async {
+        do {
+            guard let api else { throw CoreError.notRunning }
+            try await api.reopenChat(jid: jid, since: since)
+            await refreshInbox()
+        } catch {
+            toast = "Couldn't undo: \(error.localizedDescription)"
+        }
+    }
+
+    /// Ends a conversation's snooze early.
+    func wakeConversation(_ jid: String) async {
+        do {
+            guard let api else { throw CoreError.notRunning }
+            try await api.setChatSnooze(jid: jid, until: 0)
+            await refreshInbox()
+        } catch {
+            toast = "Couldn't wake it: \(error.localizedDescription)"
+        }
+    }
+
     @discardableResult
-    func snoozeConversation(_ conv: InboxConversation, until: Int64, label: String) async -> Bool {
+    func snoozeConversation(_ conv: InboxConversation, until: Int64) async -> Bool {
         guard let api else { return false }
         do {
             try await api.setChatSnooze(jid: conv.chat_jid, until: until)
-            toast = "Snoozed \(conversationLabel(conv)) — \(label)"
+            showToast("\(conversationLabel(conv)) snoozed until \(DisplayDate.upcoming(until))") { [weak self] in
+                await self?.wakeConversation(conv.chat_jid)
+            }
             await refreshInbox()
             return true
         } catch {
-            toast = "Snooze failed: \(error.localizedDescription)"
+            toast = "Couldn't snooze it: \(error.localizedDescription)"
             return false
         }
     }
@@ -3112,6 +3288,7 @@ final class AppState: ObservableObject {
         if chatFilter != "all" {
             await applyFilter("all")
         }
+        searchOpen = false
         await open(jid, source: .deepLink)
         if let text = parsed.text {
             draftStore[jid] = text
@@ -3127,6 +3304,12 @@ final class AppState: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString("https://wa.me/\(digits)", forType: .string)
         toast = "wa.me link copied"
+    }
+
+    func copyIdentifier(_ value: String, named name: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        toast = "\(name) copied"
     }
 
     func applyFilter(_ f: String) async {
@@ -3288,6 +3471,14 @@ final class AppState: ObservableObject {
             : pool
         let unread = counted.reduce(0) { $0 + $1.unread_count }
         dockBadgeSink(unread > 0 ? "\(unread)" : nil)
+    }
+
+    /// The forms this account reacts under: in LID-addressed groups an own
+    /// reaction is stored under the @lid twin.
+    func ownReactorJIDs(in chatJID: String) -> Set<String> {
+        guard let own = ownJID else { return [] }
+        guard let lid = chatMembers[chatJID]?.first(where: { $0.jid == own })?.lid else { return [own] }
+        return [own, lid]
     }
 
     /// Sender label for the transcript nick column: the full display name

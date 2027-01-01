@@ -57,6 +57,10 @@ enum MentionTokenMatcher {
     }
 }
 
+/// Keys the composer offers its owner (mention popup, reply banner) before the
+/// text view acts on them.
+enum ComposerCommand { case accept, tab, up, down, cancel }
+
 /// Composer input with colored mentions. ONE NSTextView for the composer —
 /// the AGENTS.md rule bans AppKit text views per transcript ROW, and this
 /// is not one. Resolved "@Label" tokens render in the accent color; any
@@ -73,9 +77,10 @@ struct MentionTextView: NSViewRepresentable {
     @Binding var text: String
     var resolvedLabels: [String]
     var font: NSFont
-    /// Runs before Enter is handled (mention popup accepts the first row);
-    /// return true to consume.
-    var enterInterceptor: () -> Bool
+    /// What VoiceOver calls the field.
+    var spokenLabel: String
+    /// Return true to consume the key.
+    var onCommand: (ComposerCommand) -> Bool
     var onEnter: () -> Void
     var onFocusChange: (Bool) -> Void
     /// Files dropped on the field: staged as attachments, never inserted
@@ -84,10 +89,8 @@ struct MentionTextView: NSViewRepresentable {
     /// Bump to focus the field (replaces @FocusState bridging).
     var focusRequest: Int
 
-    /// Height envelope: one line min, ~five lines max (plus the outer
-    /// .padding(6) applied by the composer — totals match the old field).
-    private static let minHeight: CGFloat = 22
-    private static let maxHeight: CGFloat = 84
+    /// Height envelope: one to five lines of the current font.
+    private var lineHeight: CGFloat { ceil(font.ascender - font.descender + font.leading) }
     /// TextKit line-fragment padding (5 per side) — stripped from the
     /// measurement width so wrapping matches the laid-out text.
     private static let sideInset: CGFloat = 10
@@ -111,6 +114,7 @@ struct MentionTextView: NSViewRepresentable {
         tv.textContainer?.widthTracksTextView = true
         tv.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         tv.string = text
+        tv.setAccessibilityLabel(spokenLabel)
         tv.onFocus = { [weak coordinator = context.coordinator] focused in
             coordinator?.parent.onFocusChange(focused)
         }
@@ -136,6 +140,7 @@ struct MentionTextView: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let tv = scroll.documentView as? ComposerTextView else { return }
+        if tv.accessibilityLabel() != spokenLabel { tv.setAccessibilityLabel(spokenLabel) }
         if !context.coordinator.isEditing, tv.string != text {
             tv.string = text
             // The undo steps describe the replaced text (a sent message,
@@ -168,7 +173,8 @@ struct MentionTextView: NSViewRepresentable {
         let bounds = attributed.boundingRect(
             with: NSSize(width: max(width - Self.sideInset, 1), height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading])
-        let height = min(max(ceil(bounds.height), Self.minHeight), Self.maxHeight)
+        let line = lineHeight
+        let height = min(max(ceil(bounds.height), line), line * 5)
         return CGSize(width: width, height: height)
     }
 
@@ -195,19 +201,20 @@ struct MentionTextView: NSViewRepresentable {
         }
 
         func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-            if selector == #selector(NSResponder.insertNewline(_:)) {
-                if parent.enterInterceptor() { return true }
-                // Plain Return sends (old TextField onSubmit behavior);
-                // ⌘/⌥ Return falls through and inserts a newline.
-                let mods = NSApp.currentEvent?.modifierFlags
-                    .intersection(.deviceIndependentFlagsMask) ?? []
-                if mods.contains(.command) || mods.contains(.option) {
-                    return false
-                }
-                parent.onEnter()
+            switch selector {
+            case #selector(NSResponder.insertNewline(_:)):
+                // Return sends; with ⇧, ⌥ or ⌘ it starts a new line. AppKit
+                // reports ⇧Return as a plain insertNewline.
+                let mods = NSApp.currentEvent?.modifierFlags ?? []
+                if !mods.isDisjoint(with: [.shift, .command, .option]) { return false }
+                if !parent.onCommand(.accept) { parent.onEnter() }
                 return true
+            case #selector(NSResponder.insertTab(_:)): return parent.onCommand(.tab)
+            case #selector(NSResponder.moveUp(_:)): return parent.onCommand(.up)
+            case #selector(NSResponder.moveDown(_:)): return parent.onCommand(.down)
+            case #selector(NSResponder.cancelOperation(_:)): return parent.onCommand(.cancel)
+            default: return false
             }
-            return false
         }
     }
 
@@ -263,11 +270,9 @@ final class ComposerTextView: NSTextView {
     }
 
     /// ⌘A and ⌘/⌥ Return are handled here because key equivalents dispatch
-    /// BEFORE keyDown: the send button owns the ⌘Return key equivalent, so
-    /// without this a modified Return while composing would trigger the
-    /// button (send) instead of inserting a newline. The SwiftUI-hosted
-    /// text view is also not reliably on the replaced-menu responder path
-    /// for ⌘A.
+    /// BEFORE keyDown, and ⌘Return never reaches doCommandBy. The
+    /// SwiftUI-hosted text view is also not reliably on the replaced-menu
+    /// responder path for ⌘A.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder == self else {
             return super.performKeyEquivalent(with: event)

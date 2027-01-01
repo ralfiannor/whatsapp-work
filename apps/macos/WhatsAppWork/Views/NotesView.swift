@@ -31,7 +31,7 @@ struct NotesChatListRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
-                Text(ChatRow.timeString(Int64(latest?.updatedAt.timeIntervalSince1970 ?? 0)))
+                Text(DisplayDate.list(Int64(latest?.updatedAt.timeIntervalSince1970 ?? 0)))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
@@ -214,7 +214,7 @@ struct NoteListRow: View, Equatable {
                 .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                 .lineLimit(1)
             HStack(spacing: 6) {
-                Text(ChatRow.timeString(Int64(note.updatedAt.timeIntervalSince1970)))
+                Text(DisplayDate.list(Int64(note.updatedAt.timeIntervalSince1970)))
                 Text(NoteMarkdown.preview(of: note.body))
                     .lineLimit(1)
             }

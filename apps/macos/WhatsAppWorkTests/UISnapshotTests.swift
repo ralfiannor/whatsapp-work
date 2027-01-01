@@ -90,20 +90,37 @@ final class UISnapshotTests: XCTestCase {
         try await render("10-group", RootView().environmentObject(group), into: folder)
         group.profileRequest = .init(chatJID: Fixture.group, jid: Fixture.ann)
         try await render("11-group-profile", RootView().environmentObject(group), into: folder)
-        try await render("12-group-light-system", RootView().environmentObject(group),
-                         appearance: .aqua, into: folder)
+        let defaults = UserDefaults.standard
+        defaults.set(16.5, forKey: TranscriptTextSize.key)
+        try await render("12-group-large-text", RootView().environmentObject(group), into: folder)
+        defaults.removeObject(forKey: TranscriptTextSize.key)
         try await render("13-group-minimum-size", RootView().environmentObject(group),
                          size: Self.minimum, into: folder)
 
         let direct = try await openState(chat: Fixture.ann)
-        direct.mediaImages[Fixture.photoRow] = Fixture.photo()
         try await render("14-direct", RootView().environmentObject(direct), into: folder)
+        try await render("17-direct-contact-info", RootView().environmentObject(direct), into: folder) {
+            direct.openProfileRequest(for: Fixture.ann, in: Fixture.ann)
+        }
 
         let empty = try await openState(chat: Fixture.emptyChat)
         try await render("15-empty-chat", RootView().environmentObject(empty), into: folder)
 
         let none = try await openState(chat: nil)
         try await render("16-nothing-selected", RootView().environmentObject(none), into: folder)
+
+        let failing = try await openState(chat: Fixture.failingChat)
+        try await render("18-load-failed", RootView().environmentObject(failing), into: folder)
+
+        let long = try await openState(chat: Fixture.group)
+        long.messagesByChat[Fixture.group] = Fixture.manyMessages(200)
+        try await render("19-new-messages-below", RootView().environmentObject(long), into: folder) {
+            long.pendingAnchor = .init(chatJID: Fixture.group, messageID: "FIXTURE10060")
+            long.messagesByChat[Fixture.group]?.removeFirst() // a new count resolves the anchor
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                long.messagesByChat[Fixture.group]?.append(Fixture.lateMessage)
+            }
+        }
     }
 
     private func renderComposer(into folder: URL) async throws {
@@ -115,7 +132,7 @@ final class UISnapshotTests: XCTestCase {
         state.draftStore[Fixture.group] = "Thanks @Ben Carter, I will look at the rollout plan after lunch and "
             + "send the numbers before the call.\nSecond line of the draft."
         state.setMentionTarget(Fixture.ben, label: "Ben Carter", for: Fixture.group)
-        state.toast = "Couldn't pin the chat: too_many_pins: only 3 chats can be pinned"
+        state.toast = "Couldn't pin the chat: only 3 chats can be pinned; unpin one first"
         try await render("20-composer-reply-toast", RootView().environmentObject(state), into: folder)
 
         let mention = try await openState(chat: Fixture.group)
@@ -148,12 +165,25 @@ final class UISnapshotTests: XCTestCase {
         inbox.showInbox()
         await inbox.refreshInbox()
         try await render("32-inbox", RootView().environmentObject(inbox), into: folder)
+        if let conversation = inbox.inbox?.work_groups.first {
+            try await render("33-inbox-undo", RootView().environmentObject(inbox), into: folder) {
+                Task { await inbox.markConversationDone(conversation) }
+            }
+        }
     }
 
     private func renderPanels(into folder: URL) async throws {
         let search = try await openState(chat: nil)
         try await render("40-search-sheet", RootView().environmentObject(search), into: folder) {
             search.searchOpen = true
+        }
+        try await render("44-search-results", RootView().environmentObject(search), into: folder) {
+            search.searchOpen = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Self.type("254700000042") }
+        }
+        search.searchOpen = false
+        try await render("45-shortcuts", RootView().environmentObject(search), into: folder) {
+            search.shortcutsOpen = true
         }
 
         let notes = try await openState(chat: nil)
@@ -164,7 +194,7 @@ final class UISnapshotTests: XCTestCase {
         notes.openNotes()
         try await render("41-notes", RootView().environmentObject(notes), into: folder)
 
-        try await render("42-settings", SettingsView().environmentObject(notes),
+        try await render("42-settings", SettingsView(updater: notes.updater).environmentObject(notes),
                          size: nil, into: folder)
 
         let logout = try await openState(chat: Fixture.ann)
@@ -173,16 +203,23 @@ final class UISnapshotTests: XCTestCase {
         }
     }
 
+    /// Types into whatever field has the keyboard (a sheet's, if one is open).
+    private static func type(_ text: String) {
+        for window in NSApp.windows {
+            (window.attachedSheet?.firstResponder as? NSTextView)?
+                .insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+    }
+
     // MARK: rendering
 
     /// Hosts the view in a real window, lets it settle, runs `change`, lets it
     /// settle again and saves the window (and its sheet, if one is open).
     private func render(_ name: String, _ view: some View, size: NSSize? = UISnapshotTests.regular,
-                        appearance: NSAppearance.Name? = nil, into folder: URL,
+                        into folder: URL,
                         change: (() -> Void)? = nil) async throws {
         let host = NSHostingView(rootView: view)
         let window = makeWindow(host, size: size ?? host.fittingSize)
-        if let appearance { window.appearance = NSAppearance(named: appearance) }
         window.center()
         window.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .seconds(1.2))
@@ -285,6 +322,8 @@ private enum Fixture {
     static let chloe = "254700000003@s.whatsapp.net"
     static let unnamed = "254700000004@s.whatsapp.net"
     static let emptyChat = "254700000005@s.whatsapp.net"
+    /// Its message page answers with an error.
+    static let failingChat = "254700000003@s.whatsapp.net"
     static let group = "120363000000000001@g.us"
     static let support = "120363000000000002@g.us"
     static let family = "120363000000000003@g.us"
@@ -329,8 +368,10 @@ private enum Fixture {
     }
 
     private static func media(_ kind: String, _ mime: String, _ size: Int64, _ state: String,
-                              name: String? = nil) -> MessageMedia {
-        MessageMedia(id: "media", kind: kind, mime: mime, size: size, filename: name, state: state)
+                              name: String? = nil, width: Int? = nil, height: Int? = nil,
+                              milliseconds: Int64? = nil) -> MessageMedia {
+        MessageMedia(id: "media", kind: kind, mime: mime, size: size, filename: name, state: state,
+                     width: width, height: height, duration_ms: milliseconds)
     }
 
     static let groupMessages: [Message] = [
@@ -381,20 +422,22 @@ private enum Fixture {
         }
     }
 
+    static let lateMessage = message(10_500, group, ben, 5, "One more thing: the window moved to 15:00.")
+
     static let directMessages: [Message] = [
         message(201, ann, ann, day + 500, "Did the invoice go out?"),
         message(202, ann, own, day + 300, "Yes, this morning. Copy attached.", kind: "document") {
             $0.media = media("document", "application/pdf", 120_400, "downloaded", name: "invoice-0042.pdf")
         },
         message(photoRow, ann, ann, 2_000, nil, kind: "image") {
-            $0.media = media("image", "image/jpeg", 340_000, "downloaded")
+            $0.media = media("image", "image/jpeg", 340_000, "downloaded", width: 1_440, height: 960)
             $0.reactions = [Reaction(reactor_jid: own, emoji: "❤️")]
         },
         message(204, ann, ann, 1_900, "The new office, almost done", kind: "image") {
             $0.media = media("image", "image/jpeg", 512_000, "not_downloaded")
         },
         message(205, ann, ann, 1_800, nil, kind: "audio") {
-            $0.media = media("audio", "audio/ogg; codecs=opus", 42_000, "not_downloaded")
+            $0.media = media("audio", "audio/ogg; codecs=opus", 42_000, "not_downloaded", milliseconds: 17_300)
         },
         message(206, ann, own, 1_000, "Looks great!", status: "sent"),
         message(207, ann, own, 950, "Can I drop by on Thursday?", status: "failed"),
@@ -431,21 +474,23 @@ private enum Fixture {
         let work_groups: [InboxConversation]
         let starred_chats: [Chat]
         let done_recent: [InboxItem]
+        let snoozed: [SnoozedConversation]
         let counts: InboxCounts
     }
 
     private static func conversation(_ jid: String, _ name: String, _ sender: String, _ text: String?,
-                                     _ age: Int64, count: Int, mention: Bool = false) -> InboxConversation {
+                                     _ age: Int64, count: Int, mention: Bool = false,
+                                     kind: String = "text") -> InboxConversation {
         InboxConversation(chat_jid: jid, chat_name: name, kind: jid.hasSuffix("@g.us") ? "group" : "direct",
                           is_work: false, is_starred: false, last_message_id: "FIXTURE112", last_rowid: 112,
-                          last_sender_jid: sender, last_text: text, last_kind: "text",
+                          last_sender_jid: sender, last_text: text, last_kind: kind,
                           last_timestamp: now - age, has_mention: mention, count: count)
     }
 
     private static let inbox = InboxResponse(
         mentions: [conversation(group, "Platform Rollout", ann, "@254700000099 can you confirm the window?",
                                 120, count: 4, mention: true)],
-        direct_messages: [conversation(ann, "Ann Lee", ann, nil, 900, count: 2),
+        direct_messages: [conversation(ann, "Ann Lee", ann, nil, 900, count: 2, kind: "image"),
                           conversation(unnamed, "", unnamed, "Hello, is this still available?", 40 * day, count: 1)],
         work_groups: [conversation(support, "Customer Support Escalations Europe and Africa", chloe,
                                    "Ticket 4821 is back: the customer still sees the old invoice", 4_000, count: 128)],
@@ -453,6 +498,8 @@ private enum Fixture {
         done_recent: [InboxItem(message_id: "FIXTURE301", rowid: 301, chat_jid: ben, chat_name: "Ben Carter",
                                 sender_jid: ben, timestamp: now - 30_000, text: "Sounds good, talk tomorrow",
                                 has_mention: false, starred: false)],
+        snoozed: [SnoozedConversation(chat_jid: chloe, chat_name: "Chloe Martin", kind: "direct",
+                                      until: now + day, count: 2)],
         counts: InboxCounts(total: 4, mentions: 1, direct: 2, work: 1)
     )
 
@@ -472,6 +519,9 @@ private enum Fixture {
             return try? encoder.encode(ChatsResponse(chats: shown, next_cursor: nil))
         case "/contacts": return try? encoder.encode(contacts)
         case "/inbox": return try? encoder.encode(inbox)
+        case "/search": return try? encoder.encode(search)
+        case "/media/\(photoRow)/file": return picture
+        case "/chats/\(failingChat)/messages": return nil
         case "/chats/\(group)/messages":
             return try? encoder.encode(MessagesResponse(messages: groupMessages, next_cursor: nil))
         case "/chats/\(ann)/messages":
@@ -480,13 +530,26 @@ private enum Fixture {
             return try? encoder.encode(MessagesResponse(messages: [], next_cursor: nil))
         case let other where other.hasSuffix("/members"): return try? encoder.encode(members)
         case let other where other.hasSuffix("/profile"): return try? encoder.encode(profile)
-        case let other where other.hasSuffix("/read"): return Data("{}".utf8)
+        case let other where ["/read", "/done", "/snooze"].contains { other.hasSuffix($0) }:
+            return Data("{}".utf8)
         default: return nil
         }
     }
 
+    private static let search = SearchResponse(
+        messages: [
+            .init(rowid: 108, message_id: "FIXTURE108", chat_jid: group, timestamp: now - 4_000, kind: "text",
+                  snippet: "Plan for today: call ⟪254700000042⟫ *before* the freeze, then deploy"),
+            .init(rowid: 201, message_id: "FIXTURE201", chat_jid: ann, timestamp: now - 9 * day, kind: "text",
+                  snippet: "New number of the office: ⟪254700000042⟫"),
+        ],
+        chats: [chats[0], chats[7]],
+        contacts: [Contact(jid: ben, full_name: "Ben Carter")])
+
     /// A drawn stand-in for a photo.
-    static func photo() -> NSImage {
+    private static let picture = photo().tiffRepresentation
+
+    private static func photo() -> NSImage {
         NSImage(size: NSSize(width: 480, height: 320), flipped: false) { rect in
             NSGradient(starting: .systemTeal, ending: .systemIndigo)?.draw(in: rect, angle: 60)
             NSColor.white.withAlphaComponent(0.85).setStroke()
