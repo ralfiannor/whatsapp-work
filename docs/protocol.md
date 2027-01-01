@@ -288,8 +288,9 @@ Local state (server-side persistent, per message/chat):
   conversation snooze. `{done: false, since: <unix seconds>}` reopens only the
   items completed since then, which undoes one Done
 - `POST /chats/{jid}/snooze` `{until: <unix seconds>}` — bulk: defers the
-  whole conversation, holding messages that arrive later; `0` wakes it, with
-  its individually snoozed messages
+  whole conversation, holding messages that arrive later; `0` clears that
+  deadline, and `{until: 0, messages: true}` also wakes messages snoozed one
+  by one
 - `POST /chats/{jid}/star` `{starred: true|false}` / `POST /chats/{jid}/work` `{work: true|false}`
 
 `done`/`star` on messages emit `message.updated` over the WebSocket; every

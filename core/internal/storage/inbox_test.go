@@ -587,8 +587,19 @@ func TestInboxListsSnoozedConversations(t *testing.T) {
 		t.Fatalf("visible inbox = %+v", inbox.Direct)
 	}
 
-	must(t, st.SetChatSnooze(ctx, alice, 0))
+	// Undoing a conversation snooze leaves a message snoozed on its own alone.
+	must(t, st.SetChatSnooze(ctx, bob, now+60))
 	must(t, st.SetChatSnooze(ctx, bob, 0))
+	inbox, _ = st.Inbox(ctx, now, 50)
+	if !reflect.DeepEqual(inbox.Snoozed, want) {
+		t.Fatalf("after undoing bob's snooze = %+v, want %+v", inbox.Snoozed, want)
+	}
+
+	must(t, st.WakeChat(ctx, alice))
+	must(t, st.WakeChat(ctx, bob))
+	if err := st.WakeChat(ctx, "404@s.whatsapp.net"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("waking an unknown chat = %v, want ErrNotFound", err)
+	}
 	inbox, _ = st.Inbox(ctx, now, 50)
 	if len(inbox.Snoozed) != 0 || inbox.Counts.Total != 2 || inbox.Direct[0].Count != 2 || inbox.Direct[1].Count != 2 {
 		t.Fatalf("after waking: snoozed %+v, direct %+v", inbox.Snoozed, inbox.Direct)

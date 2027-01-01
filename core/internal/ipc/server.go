@@ -663,8 +663,9 @@ func (s *Server) handleChatDone(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleChatSnooze(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Until   int64 `json:"until"`   // absolute unix seconds (0 = clear)
-		Minutes int64 `json:"minutes"` // legacy relative form
+		Until    int64 `json:"until"`    // absolute unix seconds (0 = clear)
+		Minutes  int64 `json:"minutes"`  // legacy relative form
+		Messages bool  `json:"messages"` // with until=0: wake single messages too
 	}
 	if err := decodeBody(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -677,7 +678,13 @@ func (s *Server) handleChatSnooze(w http.ResponseWriter, r *http.Request) {
 	case body.Minutes > 0:
 		until = time.Now().Add(time.Duration(body.Minutes) * time.Minute).Unix()
 	}
-	if err := s.api.SetChatSnooze(r.Context(), r.PathValue("jid"), until); err != nil {
+	var err error
+	if until == 0 && body.Messages {
+		err = s.api.WakeChat(r.Context(), r.PathValue("jid"))
+	} else {
+		err = s.api.SetChatSnooze(r.Context(), r.PathValue("jid"), until)
+	}
+	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "no such chat")
 			return

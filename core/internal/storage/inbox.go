@@ -495,17 +495,17 @@ func (s *Store) ReopenChatSince(ctx context.Context, jid string, sinceTS int64) 
 	return nil
 }
 
-// SetChatSnooze defers a whole conversation until untilTS. The deadline lives
-// on the chat row so messages arriving AFTER the snooze are held too —
-// per-message snooze could not do that. 0 wakes the conversation: it clears
-// the chat's deadline and those of its single messages.
+// SetChatSnooze defers a whole conversation until untilTS (0 clears it). The
+// deadline lives on the chat row so messages arriving AFTER the snooze are
+// held too — per-message snooze could not do that.
 func (s *Store) SetChatSnooze(ctx context.Context, jid string, untilTS int64) error {
-	tx, err := s.w.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("storage: chat snooze begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx,
+	return setChatSnooze(ctx, s.w, jid, untilTS)
+}
+
+func setChatSnooze(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, jid string, untilTS int64) error {
+	res, err := db.ExecContext(ctx,
 		`UPDATE chats SET snoozed_until = ?, updated_at = ? WHERE jid = ?`,
 		nullableInt(untilTS), now(), jid)
 	if err != nil {
@@ -514,14 +514,26 @@ func (s *Store) SetChatSnooze(ctx context.Context, jid string, untilTS int64) er
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	if untilTS == 0 {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE local_message_state SET snoozed_until = NULL
-			WHERE done = 0 AND snoozed_until IS NOT NULL
-			  AND (SELECT chat_jid FROM messages WHERE id = local_message_state.message_id) = ?`,
-			jid); err != nil {
-			return fmt.Errorf("storage: wake chat messages: %w", err)
-		}
+	return nil
+}
+
+// WakeChat ends every snooze of a conversation: the chat's own and those of
+// its single messages.
+func (s *Store) WakeChat(ctx context.Context, jid string) error {
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: wake chat begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := setChatSnooze(ctx, tx, jid, 0); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE local_message_state SET snoozed_until = NULL
+		WHERE done = 0 AND snoozed_until IS NOT NULL
+		  AND (SELECT chat_jid FROM messages WHERE id = local_message_state.message_id) = ?`,
+		jid); err != nil {
+		return fmt.Errorf("storage: wake chat messages: %w", err)
 	}
 	return tx.Commit()
 }

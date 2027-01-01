@@ -1713,7 +1713,16 @@ func (a *App) ReopenChatSince(ctx context.Context, jid string, sinceTS int64) er
 	return nil
 }
 
-// SetChatSnooze defers a whole conversation until untilTS (0 = wake); the
+// WakeChat ends a conversation's snooze and those of its single messages.
+func (a *App) WakeChat(ctx context.Context, jid string) error {
+	if err := a.store.WakeChat(ctx, jid); err != nil {
+		return err
+	}
+	a.emitInboxChanged("chat_snooze")
+	return nil
+}
+
+// SetChatSnooze defers a whole conversation until untilTS (0 clears it); the
 // deadline holds messages that arrive after it was set.
 func (a *App) SetChatSnooze(ctx context.Context, jid string, untilTS int64) error {
 	if err := a.store.SetChatSnooze(ctx, jid, untilTS); err != nil {
