@@ -79,8 +79,8 @@ final class AppState: ObservableObject {
     var mentionTargetStore: [String: [String: String]] = [:]
     private var mentionGenerations = ChatMentionGenerationStore()
     @Published var contactNames: [String: String] = [:]
-    @Published var mediaImages: [Int64: NSImage] = [:]
-    @Published var mediaBusy: Set<Int64> = []
+    /// Not @Published: media bubbles observe it directly (see the type).
+    let mediaPreviews = MediaPreviewStore()
     @Published private var replyStore = ChatReplyStore()
     @Published var searchOpen = false
     /// Log Out wipes the whole local history and media cache: every entry
@@ -1369,9 +1369,7 @@ final class AppState: ObservableObject {
         selectedChat = nil
         notesOpen = false
         lastOpenedChat = nil
-        mediaImages = [:]
-        mediaImageBytes = [:]
-        mediaBusy = []
+        mediaPreviews.reset()
         chatMembers = [:]
         chatMembersFetchedAt = [:]
         contactNames = [:]
@@ -1831,8 +1829,7 @@ final class AppState: ObservableObject {
 
     private func switchOpenedChat(to chat: String) {
         if lastOpenedChat != chat {
-            mediaImages.removeAll(keepingCapacity: false) // bound decoded-image RAM per chat
-            mediaImageBytes.removeAll()
+            mediaPreviews.removeAllImages()
             // Drafts and mention targets swap per chat (returning restores).
             if let prev = lastOpenedChat {
                 mentionTargetStore[prev] = mentionTargets
@@ -2650,9 +2647,8 @@ final class AppState: ObservableObject {
     /// ≤220×200 pt, so 480 px covers 2× retina; full pixels never enter
     /// memory (R6 budget discipline).
     func ensureMedia(_ message: Message) async {
-        guard !mediaBusy.contains(message.id), message.media != nil else { return }
-        mediaBusy.insert(message.id)
-        defer { mediaBusy.remove(message.id) }
+        guard message.media != nil, mediaPreviews.beginLoad(message.id) else { return }
+        defer { mediaPreviews.endLoad(message.id) }
         guard let captured = runtimeClient else { return }
 
         guard let client = apiClient,
@@ -2664,9 +2660,7 @@ final class AppState: ObservableObject {
             // A logout/restart mid-download must not write this session's
             // image bytes into the replacement session's caches.
             guard isCurrentRefreshClient(captured) else { return }
-            mediaImages[message.id] = decoded.image
-            mediaImageBytes[message.id] = decoded.bytes
-            trimMediaImages(maxBytes: Self.mediaCacheByteBudget, keeping: message.id)
+            mediaPreviews.store(decoded, for: message.id)
         }
     }
 
@@ -2701,7 +2695,7 @@ final class AppState: ObservableObject {
         guard let captured = runtimeClient else { return }
         previewGeneration &+= 1
         let generation = previewGeneration
-        let instant = mediaImages[message.id]
+        let instant = mediaPreviews.images[message.id]
         if let instant {
             previewImage = (instant, message) // instant, upgraded below
         }
@@ -2775,25 +2769,6 @@ final class AppState: ObservableObject {
         guard let window = NSApp.keyWindow ?? NSApp.windows.first,
               await panel.beginSheetModal(for: window) == .OK else { return nil }
         return panel.url
-    }
-
-    /// Decoded-image RAM budget: ~48 MB of bitmaps, evicting oldest-media
-    /// entries (rowids grow with recency) first. A count-only cap let 240
-    /// × 720 px bitmaps accumulate to hundreds of MB.
-    private static let mediaCacheByteBudget = 48 << 20
-    private var mediaImageBytes: [Int64: Int] = [:]
-
-    /// `keeping`: the image that was just loaded. In old history its rowid is
-    /// the lowest, and evicting it right away made tapping it do nothing.
-    private func trimMediaImages(maxBytes: Int, keeping loaded: Int64) {
-        var total = mediaImageBytes.values.reduce(0, +)
-        guard total > maxBytes else { return }
-        for id in mediaImageBytes.keys.sorted(by: <) where id != loaded {
-            guard total > maxBytes else { break }
-            total -= mediaImageBytes[id] ?? 0
-            mediaImages.removeValue(forKey: id)
-            mediaImageBytes.removeValue(forKey: id)
-        }
     }
 
     /// Sendable box: a decoded image crossing from the detached decode task

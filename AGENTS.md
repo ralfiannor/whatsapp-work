@@ -121,6 +121,14 @@ in a request path is a bug. Full-scan diagnostics (COUNT/GROUP BY) are for
   body on EVERY `AppState` change — its `==` is never consulted. Pass rows
   plain values, plus a plain `AppState` reference for actions (`ChatRow`,
   `MessageBubble` + `MessageBubble.Labels`, `IRCLineText`).
+- The transcript `List` rebuilds a row only when its `Message` or a stored
+  value of `MessageList` changes. Anything the row closure reads from
+  `AppState` alone never reaches the row, even though `MessageList.body`
+  re-runs (in v0.3.2 decoded images never appeared, and a contact rename
+  that kept the nick column width never reached the rows). Route such state
+  through a `MessageList` stored value (`namesVersion`, `ownJID`), or a
+  narrow `ObservableObject` only the leaf observes (`MediaPreviewStore` →
+  `MediaBubble`).
 - In `List(selection:)`, don't `.tag(id)` rows of a `ForEach` over
   `Identifiable` data whose id is the selection type: the ids already are
   the tags, and an explicit tag inside the row closure makes the List build
@@ -146,8 +154,8 @@ in a request path is a bug. Full-scan diagnostics (COUNT/GROUP BY) are for
   `defaultScrollAnchor(.bottom)` does not position a List; open/switch
   scrolls to the bottom sentinel explicitly.
 - Image decode goes through `downsampledImage` in a detached task
-  (`nonisolated`); decoded-image RAM is byte-budgeted (`mediaImages` +
-  `mediaImageBytes` stay in sync on every path).
+  (`nonisolated`); decoded-image RAM is byte-budgeted inside
+  `MediaPreviewStore` (images and their byte costs change together).
 - Replace-after-await races: `open()`, `loadOlderMessages`, `refreshChats`
   must MERGE, not overwrite (WS events land during fetches). Filtered chat
   views (`unread`/`mentions`) are server-authoritative — never merge local
