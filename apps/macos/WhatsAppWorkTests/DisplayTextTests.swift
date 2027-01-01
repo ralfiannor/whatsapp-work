@@ -102,16 +102,6 @@ final class DisplayTextTests: XCTestCase {
         XCTAssertEqual(MentionQuery.matches("xyz", in: names), [])
     }
 
-    @MainActor
-    func testSnoozeChoiceNamesTheDayItMeans() throws {
-        let calendar = Calendar.current
-        let noon = try XCTUnwrap(calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date()))
-        let early = try XCTUnwrap(calendar.date(bySettingHour: 7, minute: 30, second: 0, of: Date()))
-        XCTAssertEqual(SnoozeOption.all(at: noon).map(\.title), ["1 Hour", "Tomorrow at 09:00", "Next Week"])
-        XCTAssertEqual(SnoozeOption.all(at: early).map(\.title), ["1 Hour", "Today at 09:00", "Next Week"])
-        XCTAssertEqual(SnoozeOption.all(at: early).map(\.label), ["1 hour", "today 09:00", "next week"])
-    }
-
     func testSnippetBoldsMatchesAndNothingElse() {
         let text = SearchSnippet.attributed("call ⟪Ann⟫ *now* or see [here](https://example.com) ⟪Ann⟫")
         XCTAssertEqual(String(text.characters), "call Ann *now* or see [here](https://example.com) Ann")

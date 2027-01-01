@@ -89,8 +89,11 @@ final class AppState: ObservableObject {
     /// Per-chat composer drafts (not published: keystrokes must stay inside
     /// ComposerBar). Switching chats preserves, returning restores.
     var draftStore: [String: String] = [:]
-    /// Files picked but not sent yet, per chat, like the drafts.
-    var stagedFiles: [String: [URL]] = [:]
+    /// Files picked but not sent yet, per chat, like the drafts. The only
+    /// copy: a composer that kept its own could offer a sent file again.
+    @Published var stagedFiles: [String: [URL]] = [:]
+    /// One for the app: a send outlives the composer that started it.
+    let mediaSubmit = ComposerMediaSubmitAction()
     /// Per-chat @mention target maps — the jid→"@Label" pairs that make a
     /// restored draft's "@Name" tokens send as real mentions.
     var mentionTargetStore: [String: [String: String]] = [:]
@@ -2624,6 +2627,38 @@ final class AppState: ObservableObject {
         }
         pruneFinalizedProvisionalEchoes(in: chat)
         enforceTranscriptRetention()
+    }
+
+    /// Sends the files waiting in `chat`, the caption with the first one.
+    /// Meanwhile another chat, or no window at all, may be on screen, so all
+    /// that must be right afterwards is settled here, not in the composer.
+    func sendStagedFiles(in chat: String, draft: String, caption: String,
+                         visibleDraft: @MainActor () -> String) async -> ComposerMediaSendCompletion {
+        let outcome = await mediaSubmit.submit(
+            chatJID: chat, draft: draft, attachmentURLs: stagedFiles[chat] ?? [], caption: caption,
+            send: { request in
+                await self.sendAttachment(url: request.attachmentURL, caption: request.caption, in: request.chatJID)
+            },
+            completionState: {
+                ComposerMediaCompositionSnapshot(
+                    ownerDraft: self.draftStore[chat],
+                    visibleChatJID: self.selectedChat ?? "",
+                    visibleDraft: visibleDraft(),
+                    visibleAttachmentURLs: self.stagedFiles[chat] ?? []
+                )
+            }
+        )
+        if !outcome.sentURLs.isEmpty {
+            // No entry: the chat was folded into another one, and its files with it.
+            for key in stagedFiles[chat] == nil ? Array(stagedFiles.keys) : [chat] {
+                stagedFiles[key]?.removeAll { outcome.sentURLs.contains($0) }
+            }
+        }
+        if outcome.completion.clearsOwnerDraft {
+            draftStore[chat] = ""
+            draftPrefillRequest += 1 // the composer on screen may be a newer one
+        }
+        return outcome.completion
     }
 
     /// Sends a user-picked image with the composer draft as its caption.

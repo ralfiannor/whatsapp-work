@@ -105,7 +105,7 @@ struct TranscriptView: View {
                             ownReactors: state.ownReactorJIDs(in: chatJID))
                     .overlay(alignment: .bottom) { ToastView() }
                 Divider()
-                ComposerBar(chatJID: chatJID, fontSize: fontSize)
+                ComposerBar(chatJID: chatJID, fontSize: fontSize, mediaSubmitAction: state.mediaSubmit)
             }
             // Files dragged anywhere over the chat stage as attachments
             // (the composer field routes its own drops the same way).
@@ -894,14 +894,14 @@ struct ComposerBar: View {
     let chatJID: String
     /// Same size as the transcript above: what is typed reads like what is sent.
     let fontSize: Double
+    @ObservedObject var mediaSubmitAction: ComposerMediaSubmitAction
     @EnvironmentObject var state: AppState
     @State private var draft = ""
     @State private var fieldFocused = false
     /// Picked-but-not-sent files. Two-step attach: paperclip, paste and
     /// drop only stage; the user types a caption, Enter / send ships them
     /// together (the caption rides on the first file).
-    @State private var attachments: [URL] = []
-    @StateObject private var mediaSubmitAction = ComposerMediaSubmitAction()
+    private var attachments: [URL] { state.stagedFiles[chatJID] ?? [] }
     @State private var mentionMembers: [APIClient.GroupMember] = []
     @State private var mentionPrefix = ""
     @State private var mentionActive = false
@@ -926,14 +926,7 @@ struct ComposerBar: View {
             inputRow
         }
         .padding(10)
-        .onAppear {
-            draft = state.draftStore[chatJID] ?? ""
-            attachments = state.stagedFiles[chatJID] ?? []
-        }
-        .onChange(of: attachments) { _, files in
-            // Files on their way are not waiting: submit() settles them.
-            if !mediaSubmitAction.isSubmitting { state.stagedFiles[chatJID] = files }
-        }
+        .onAppear { draft = state.draftStore[chatJID] ?? "" }
         .onChange(of: draft) { _, d in
             if state.draftStore[chatJID] != d {
                 mediaSubmitAction.noteCompositionChanged(for: chatJID)
@@ -973,8 +966,6 @@ struct ComposerBar: View {
         }
         .onChange(of: chatJID) { _, newChat in
             draft = state.draftStore[newChat] ?? ""
-            // Staged files belong to the chat they were picked in, and wait there.
-            attachments = state.stagedFiles[newChat] ?? []
             mentionActive = false
             mentionPrefix = ""
             // Roster MUST follow the chat: mentionMembers is @State fetched
@@ -983,7 +974,11 @@ struct ComposerBar: View {
             mentionMembers = []
         }
         .onChange(of: mentionPrefix) { _, _ in mentionIndex = 0 }
-        .onDisappear { mentionActive = false }
+        .onDisappear {
+            mentionActive = false
+            // Left on, the next composer would not be given the keyboard.
+            state.composerFieldFocused = false
+        }
     }
 
     @ViewBuilder
@@ -1164,18 +1159,18 @@ struct ComposerBar: View {
         }
         guard staged != attachments else { return }
         mediaSubmitAction.noteCompositionChanged(for: chatJID)
-        attachments = staged
+        state.stagedFiles[chatJID] = staged
         state.composerFocusRequest += 1
     }
 
     private func removeAttachment(_ url: URL) {
         mediaSubmitAction.noteCompositionChanged(for: chatJID)
-        attachments.removeAll { $0 == url }
+        state.stagedFiles[chatJID]?.removeAll { $0 == url }
     }
 
     private func removeAllAttachments() {
         mediaSubmitAction.noteCompositionChanged(for: chatJID)
-        attachments = []
+        state.stagedFiles[chatJID] = nil
     }
 
     private var inputField: some View {
@@ -1330,47 +1325,11 @@ struct ComposerBar: View {
         guard !text.isEmpty || !attachments.isEmpty, state.acceptsSend() else { return }
         // Attachment flow: files + caption (draft) leave together.
         if !attachments.isEmpty {
-            let ownerChatJID = chatJID
-            let files = attachments
-            // On their way: reopening the chat meanwhile must not offer them
-            // again, or they would go out twice.
-            state.stagedFiles[ownerChatJID] = nil
-            let outcome = await mediaSubmitAction.submit(
-                chatJID: ownerChatJID,
-                draft: draft,
-                attachmentURLs: attachments,
-                caption: text,
-                send: { request in
-                    await state.sendAttachment(
-                        url: request.attachmentURL,
-                        caption: request.caption,
-                        in: request.chatJID
-                    )
-                },
-                completionState: {
-                    ComposerMediaCompositionSnapshot(
-                        ownerDraft: state.draftStore[ownerChatJID],
-                        visibleChatJID: state.selectedChat ?? "",
-                        visibleDraft: draft,
-                        visibleAttachmentURLs: attachments
-                    )
-                }
-            )
-            if outcome.completion.clearsOwnerDraft {
-                state.draftStore[ownerChatJID] = ""
-            }
-            if outcome.completion.clearsVisibleDraft {
+            let completion = await state.sendStagedFiles(in: chatJID, draft: draft, caption: text,
+                                                         visibleDraft: { draft })
+            if completion.clearsVisibleDraft {
                 draft = ""
                 mentionActive = false
-            }
-            let unsent = files.filter { !outcome.sentURLs.contains($0) }
-            if state.selectedChat == ownerChatJID {
-                attachments.removeAll { outcome.sentURLs.contains($0) }
-                // Left and came back while they were sent: the strip is empty.
-                if attachments.isEmpty { attachments = unsent }
-                state.stagedFiles[ownerChatJID] = attachments
-            } else if state.screen == .main {
-                state.stagedFiles[ownerChatJID] = unsent
             }
             return
         }

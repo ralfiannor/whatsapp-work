@@ -126,19 +126,13 @@ struct SnoozeOption: Identifiable {
 
     var id: Character { key }
 
-    @MainActor static var all: [SnoozeOption] { all(at: Date()) }
-
-    /// Before nine the next morning is today's.
-    @MainActor static func all(at now: Date) -> [SnoozeOption] {
-        let morning = Date(timeIntervalSince1970: TimeInterval(AppState.nextMorning(from: now)))
-        let day = Calendar.current.isDate(morning, inSameDayAs: now) ? "today" : "tomorrow"
-        return [
-            SnoozeOption(title: "1 Hour", key: "h", label: "1 hour", until: { AppState.snoozeOneHour }),
-            SnoozeOption(title: "\(day.capitalized) at 09:00", key: "t", label: "\(day) 09:00",
-                         until: { AppState.nextMorning() }),
-            SnoozeOption(title: "Next Week", key: "w", label: "next week", until: { AppState.snoozeNextWeek() }),
-        ]
-    }
+    /// No day in "until 09:00": a menu built before nine may open after it.
+    /// The confirmation names the day.
+    @MainActor static let all: [SnoozeOption] = [
+        SnoozeOption(title: "1 Hour", key: "h", label: "1 hour", until: { AppState.snoozeOneHour }),
+        SnoozeOption(title: "Until 09:00", key: "t", label: "until 09:00", until: { AppState.nextMorning() }),
+        SnoozeOption(title: "Next Week", key: "w", label: "next week", until: { AppState.snoozeNextWeek() }),
+    ]
 }
 
 /// Transcript (and composer) text size, in points.
