@@ -1992,6 +1992,9 @@ struct SidePanel: View {
                     Button("Try Again") { Task { await state.loadMembers(for: chatJID) } }
                 }
                 .padding(12)
+            } else if state.chatMembers[chatJID] != nil {
+                // WhatsApp lists nobody, such as in a group you have left.
+                Text("No members to show").font(.callout).foregroundStyle(.secondary)
             } else {
                 DelayedView { ProgressView().controlSize(.small) }
             }
