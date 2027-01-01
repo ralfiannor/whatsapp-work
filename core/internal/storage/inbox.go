@@ -255,6 +255,46 @@ const inboxQuery = `
 	JOIN chats c ON c.jid = m.chat_jid
 	ORDER BY p.newest_key DESC`
 
+// snoozedQuery is inboxQuery's complement: the conversations whose pending
+// items a snooze hides, on the chat or on the message, whichever ends later.
+const snoozedQuery = `
+	SELECT m.chat_jid, c.display_name, c.kind, COUNT(*),
+	       MIN(MAX(COALESCE(ls.snoozed_until, 0), COALESCE(c.snoozed_until, 0))) AS wakes
+	FROM local_message_state ls
+	CROSS JOIN messages m ON m.id = ls.message_id
+	JOIN chats c ON c.jid = m.chat_jid
+	WHERE ls.done = 0
+	  AND (ls.snoozed_until > ? OR c.snoozed_until > ?)
+	  AND m.from_me = 0
+	  AND m.source = 'live'
+	  AND m.revoked = 0
+	  AND m.kind != 'system'
+	  AND `+inboxEligible+`
+	GROUP BY m.chat_jid
+	ORDER BY wakes, m.chat_jid
+	LIMIT ?`
+
+// fillSnoozed lists the conversations a snooze hides. Without a running
+// snooze — the usual case — it costs only the deadline lookup.
+func (s *Store) fillSnoozed(ctx context.Context, out *core.Inbox, nowTS int64, limit int) error {
+	if next, err := s.NextSnoozeExpiry(ctx, nowTS); err != nil || next == 0 {
+		return err
+	}
+	rows, err := s.r.QueryContext(ctx, snoozedQuery, nowTS, nowTS, limit)
+	if err != nil {
+		return fmt.Errorf("storage: inbox snoozed: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c core.SnoozedConversation
+		if err := rows.Scan(&c.ChatJID, &c.ChatName, &c.Kind, &c.Count, &c.Until); err != nil {
+			return err
+		}
+		out.Snoozed = append(out.Snoozed, c)
+	}
+	return rows.Err()
+}
+
 // Inbox returns the actionable work inbox at instant nowTS as CONVERSATIONS:
 // for each chat with pending items (live, incoming, not done, snooze lapsed
 // — and the chat itself not snoozed), one digest row with the newest item,
@@ -279,6 +319,7 @@ func (s *Store) Inbox(ctx context.Context, nowTS int64, limit int) (*core.Inbox,
 		WorkGroups:   []core.InboxConversation{},
 		StarredChats: []core.Chat{},
 		DoneRecent:   []core.InboxItem{},
+		Snoozed:      []core.SnoozedConversation{},
 	}
 
 	rows, err := s.r.QueryContext(ctx, inboxQuery, nowTS, nowTS, limit)
@@ -337,6 +378,9 @@ func (s *Store) Inbox(ctx context.Context, nowTS int64, limit int) (*core.Inbox,
 		out.StarredChats = append(out.StarredChats, *c)
 	}
 	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.fillSnoozed(ctx, out, nowTS, limit); err != nil {
 		return nil, err
 	}
 	return out, s.fillDoneRecent(ctx, out, nowTS)
@@ -429,11 +473,38 @@ func (s *Store) SetChatDone(ctx context.Context, jid string, done bool) error {
 	return tx.Commit()
 }
 
-// SetChatSnooze defers a whole conversation until untilTS (0 = clear). The
-// deadline lives on the chat row so messages arriving AFTER the snooze are
-// held too — per-message snooze could not do that.
+// ReopenChatSince undoes a conversation-level Done: it reopens only the items
+// completed at or after sinceTS. SetChatDone(false) would also bring back
+// everything that was done in this chat before.
+func (s *Store) ReopenChatSince(ctx context.Context, jid string, sinceTS int64) error {
+	var known int
+	if err := s.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM chats WHERE jid = ?`, jid).Scan(&known); err != nil {
+		return fmt.Errorf("storage: reopen chat: %w", err)
+	}
+	if known == 0 {
+		return ErrNotFound
+	}
+	if _, err := s.w.ExecContext(ctx, `
+		UPDATE local_message_state SET done = 0, done_at = NULL
+		WHERE done = 1 AND done_at >= ?
+		  AND (SELECT chat_jid FROM messages WHERE id = local_message_state.message_id) = ?`,
+		sinceTS, jid); err != nil {
+		return fmt.Errorf("storage: reopen chat: %w", err)
+	}
+	return nil
+}
+
+// SetChatSnooze defers a whole conversation until untilTS. The deadline lives
+// on the chat row so messages arriving AFTER the snooze are held too —
+// per-message snooze could not do that. 0 wakes the conversation: it clears
+// the chat's deadline and those of its single messages.
 func (s *Store) SetChatSnooze(ctx context.Context, jid string, untilTS int64) error {
-	res, err := s.w.ExecContext(ctx,
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: chat snooze begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
 		`UPDATE chats SET snoozed_until = ?, updated_at = ? WHERE jid = ?`,
 		nullableInt(untilTS), now(), jid)
 	if err != nil {
@@ -442,7 +513,16 @@ func (s *Store) SetChatSnooze(ctx context.Context, jid string, untilTS int64) er
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if untilTS == 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE local_message_state SET snoozed_until = NULL
+			WHERE done = 0 AND snoozed_until IS NOT NULL
+			  AND (SELECT chat_jid FROM messages WHERE id = local_message_state.message_id) = ?`,
+			jid); err != nil {
+			return fmt.Errorf("storage: wake chat messages: %w", err)
+		}
+	}
+	return tx.Commit()
 }
 
 // attachReactions loads reactions for a page of messages in one query.

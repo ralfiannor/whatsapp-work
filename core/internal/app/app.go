@@ -1704,7 +1704,16 @@ func (a *App) SetChatDone(ctx context.Context, jid string, done bool) error {
 	return nil
 }
 
-// SetChatSnooze defers a whole conversation until untilTS (0 = clear); the
+// ReopenChatSince undoes a SetChatDone made at or after sinceTS.
+func (a *App) ReopenChatSince(ctx context.Context, jid string, sinceTS int64) error {
+	if err := a.store.ReopenChatSince(ctx, jid, sinceTS); err != nil {
+		return err
+	}
+	a.emitInboxChanged("chat_done")
+	return nil
+}
+
+// SetChatSnooze defers a whole conversation until untilTS (0 = wake); the
 // deadline holds messages that arrive after it was set.
 func (a *App) SetChatSnooze(ctx context.Context, jid string, untilTS int64) error {
 	if err := a.store.SetChatSnooze(ctx, jid, untilTS); err != nil {

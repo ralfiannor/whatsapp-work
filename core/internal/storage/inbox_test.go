@@ -7,6 +7,8 @@ package storage_test
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -542,5 +544,92 @@ func TestInboxDoneRecent(t *testing.T) {
 	inbox, _ = st.Inbox(ctx, now+8*24*3600, 50)
 	if len(inbox.DoneRecent) != 0 {
 		t.Fatalf("stale done item still listed: %+v", inbox.DoneRecent)
+	}
+}
+
+// What a snooze hides stays listed with the time it comes back, and waking the
+// conversation brings back both kinds of snooze.
+func TestInboxListsSnoozedConversations(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	alice, bob := "a@s.whatsapp.net", "b@s.whatsapp.net"
+	rows := map[string]int64{}
+	for i, x := range []struct{ id, jid string }{{"a1", alice}, {"a2", alice}, {"b1", bob}, {"b2", bob}} {
+		if err := st.EnsureChat(ctx, chat(x.jid, core.KindDirect, "Chat "+x.jid[:1])); err != nil {
+			t.Fatal(err)
+		}
+		m := msg(x.id, x.jid, x.jid, false, now+int64(i), "hello")
+		if _, err := st.InsertMessage(ctx, &m); err != nil {
+			t.Fatal(err)
+		}
+		rows[x.id] = m.ID
+	}
+	inbox, err := st.Inbox(ctx, now, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inbox.Snoozed == nil || len(inbox.Snoozed) != 0 {
+		t.Fatalf("snoozed without a snooze = %#v, want an empty list", inbox.Snoozed)
+	}
+
+	must(t, st.SetChatSnooze(ctx, alice, now+7200))
+	must(t, st.SetMessageSnoozed(ctx, rows["b1"], now+600))
+	inbox, _ = st.Inbox(ctx, now, 50)
+	want := []core.SnoozedConversation{
+		{ChatJID: bob, ChatName: "Chat b", Kind: "direct", Until: now + 600, Count: 1},
+		{ChatJID: alice, ChatName: "Chat a", Kind: "direct", Until: now + 7200, Count: 2},
+	}
+	if !reflect.DeepEqual(inbox.Snoozed, want) {
+		t.Fatalf("snoozed = %+v, want %+v", inbox.Snoozed, want)
+	}
+	if inbox.Counts.Total != 1 || inbox.Direct[0].ChatJID != bob || inbox.Direct[0].Count != 1 {
+		t.Fatalf("visible inbox = %+v", inbox.Direct)
+	}
+
+	must(t, st.SetChatSnooze(ctx, alice, 0))
+	must(t, st.SetChatSnooze(ctx, bob, 0))
+	inbox, _ = st.Inbox(ctx, now, 50)
+	if len(inbox.Snoozed) != 0 || inbox.Counts.Total != 2 || inbox.Direct[0].Count != 2 || inbox.Direct[1].Count != 2 {
+		t.Fatalf("after waking: snoozed %+v, direct %+v", inbox.Snoozed, inbox.Direct)
+	}
+}
+
+// Undoing a Done must not bring back what was done in the chat before it.
+func TestReopenChatSinceReopensOnlyThatDone(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	alice := "a@s.whatsapp.net"
+	must(t, st.EnsureChat(ctx, chat(alice, core.KindDirect, "A")))
+	old := msg("old", alice, alice, false, now, "handled last week")
+	if _, err := st.InsertMessage(ctx, &old); err != nil {
+		t.Fatal(err)
+	}
+	must(t, st.SetChatDone(ctx, alice, true))
+	since := now + 2
+	for time.Now().Unix() < since {
+		time.Sleep(50 * time.Millisecond)
+	}
+	for i, id := range []string{"n1", "n2"} {
+		m := msg(id, alice, alice, false, now+int64(i)+1, "new")
+		if _, err := st.InsertMessage(ctx, &m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(t, st.SetChatDone(ctx, alice, true))
+	must(t, st.ReopenChatSince(ctx, alice, since))
+	inbox, err := st.Inbox(ctx, now, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox.Direct) != 1 || inbox.Direct[0].Count != 2 {
+		t.Fatalf("reopened = %+v, want the 2 new items", inbox.Direct)
+	}
+	if len(inbox.DoneRecent) != 1 || inbox.DoneRecent[0].MessageID != "old" {
+		t.Fatalf("done = %+v, want only the old item", inbox.DoneRecent)
+	}
+	if err := st.ReopenChatSince(ctx, "404@s.whatsapp.net", since); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("unknown chat: %v, want ErrNotFound", err)
 	}
 }

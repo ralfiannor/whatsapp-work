@@ -6,6 +6,7 @@ import "context"
 const (
 	PinnedChatsQuery = pinnedChatsQuery
 	InboxQuery       = inboxQuery
+	SnoozedQuery     = snoozedQuery
 )
 
 // Writes counts the rows written so far on the writer connection, search
