@@ -622,6 +622,8 @@ struct ComposerMediaSubmitOutcome: Equatable {
 @MainActor
 final class ComposerMediaSubmitAction: ObservableObject {
     @Published private(set) var isSubmitting = false
+    /// Whose files are going out; another chat may be on screen.
+    private(set) var sendingChat: String?
     /// 1-based position of the file being sent, for "2/5" progress.
     @Published private(set) var sendingIndex = 0
     @Published private(set) var sendingTotal = 0
@@ -654,6 +656,7 @@ final class ComposerMediaSubmitAction: ObservableObject {
             )
         }
 
+        sendingChat = operation.chatJID
         isSubmitting = true
         sendingTotal = operation.attachmentURLs.count
         var sent: [URL] = []
@@ -677,6 +680,7 @@ final class ComposerMediaSubmitAction: ObservableObject {
             visibleAttachmentURLs: snapshot.visibleAttachmentURLs
         )
         isSubmitting = tracker.isSubmitting
+        sendingChat = nil
         sendingIndex = 0
         sendingTotal = 0
         return ComposerMediaSubmitOutcome(

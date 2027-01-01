@@ -926,7 +926,10 @@ struct ComposerBar: View {
             inputRow
         }
         .padding(10)
-        .onAppear { draft = state.draftStore[chatJID] ?? "" }
+        .onAppear {
+            draft = state.draftStore[chatJID] ?? ""
+            state.composerFieldFocused = fieldFocused
+        }
         .onChange(of: draft) { _, d in
             if state.draftStore[chatJID] != d {
                 mediaSubmitAction.noteCompositionChanged(for: chatJID)
@@ -1061,7 +1064,7 @@ struct ComposerBar: View {
     }
 
     private var attachmentStatus: String {
-        if mediaSubmitAction.isSubmitting {
+        if mediaSubmitAction.sendingChat == chatJID {
             return "Sending \(mediaSubmitAction.sendingIndex) of \(mediaSubmitAction.sendingTotal)…"
         }
         return "\(attachments.count) files. Your text becomes the first file's caption."

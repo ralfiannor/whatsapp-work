@@ -92,6 +92,8 @@ final class AppState: ObservableObject {
     /// Files picked but not sent yet, per chat, like the drafts. The only
     /// copy: a composer that kept its own could offer a sent file again.
     @Published var stagedFiles: [String: [URL]] = [:]
+    /// Chats folded into another one, for a send that was under way.
+    private var foldedInto: [String: String] = [:]
     /// One for the app: a send outlives the composer that started it.
     let mediaSubmit = ComposerMediaSubmitAction()
     /// Per-chat @mention target maps — the jid→"@Label" pairs that make a
@@ -667,6 +669,7 @@ final class AppState: ObservableObject {
                (draftStore[mergedInto] ?? "").isEmpty {
                 draftStore[mergedInto] = typed
             }
+            foldedInto[jid] = mergedInto
             if let mergedInto, let files = stagedFiles.removeValue(forKey: jid), !files.isEmpty,
                (stagedFiles[mergedInto] ?? []).isEmpty {
                 stagedFiles[mergedInto] = files
@@ -1456,6 +1459,7 @@ final class AppState: ObservableObject {
         previewLoadCoordinator = PreviewLoadCoordinator()
         draftStore = [:]
         stagedFiles = [:]
+        foldedInto = [:]
         mentionTargetStore = [:]
         mentionGenerations = ChatMentionGenerationStore()
         replyStore.clear()
@@ -2634,6 +2638,8 @@ final class AppState: ObservableObject {
     /// that must be right afterwards is settled here, not in the composer.
     func sendStagedFiles(in chat: String, draft: String, caption: String,
                          visibleDraft: @MainActor () -> String) async -> ComposerMediaSendCompletion {
+        // Folded meanwhile, its files and draft are in the other chat.
+        func home() -> String { stagedFiles[chat] == nil ? foldedInto[chat] ?? chat : chat }
         let outcome = await mediaSubmit.submit(
             chatJID: chat, draft: draft, attachmentURLs: stagedFiles[chat] ?? [], caption: caption,
             send: { request in
@@ -2641,21 +2647,19 @@ final class AppState: ObservableObject {
             },
             completionState: {
                 ComposerMediaCompositionSnapshot(
-                    ownerDraft: self.draftStore[chat],
+                    ownerDraft: self.draftStore[home()],
                     visibleChatJID: self.selectedChat ?? "",
                     visibleDraft: visibleDraft(),
-                    visibleAttachmentURLs: self.stagedFiles[chat] ?? []
+                    visibleAttachmentURLs: self.stagedFiles[home()] ?? []
                 )
             }
         )
+        let owner = home()
         if !outcome.sentURLs.isEmpty {
-            // No entry: the chat was folded into another one, and its files with it.
-            for key in stagedFiles[chat] == nil ? Array(stagedFiles.keys) : [chat] {
-                stagedFiles[key]?.removeAll { outcome.sentURLs.contains($0) }
-            }
+            stagedFiles[owner]?.removeAll { outcome.sentURLs.contains($0) }
         }
         if outcome.completion.clearsOwnerDraft {
-            draftStore[chat] = ""
+            draftStore[owner] = ""
             draftPrefillRequest += 1 // the composer on screen may be a newer one
         }
         return outcome.completion

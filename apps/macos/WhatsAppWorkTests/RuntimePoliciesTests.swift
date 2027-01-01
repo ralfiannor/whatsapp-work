@@ -4690,16 +4690,20 @@ final class RuntimeStateRegressionTests: XCTestCase {
         state.chats = [runtimeChat(lid)]
         state.selectedChat = lid
         state.stagedFiles[lid] = [URL(fileURLWithPath: "/photo.png")]
+        state.draftStore[lid] = "caption"
         let send = Task {
-            await state.sendStagedFiles(in: lid, draft: "", caption: "", visibleDraft: { "" })
+            await state.sendStagedFiles(in: lid, draft: "caption", caption: "caption", visibleDraft: { "caption" })
         }
         await gate.waitUntilStarted()
+        XCTAssertEqual(state.mediaSubmit.sendingChat, lid)
         endpoints.emitEvent(.chatRemoved(lid, mergedInto: phone))
         await settle { state.selectedChat == phone }
         await gate.succeed(Data([1]))
         _ = await send.value
         XCTAssertEqual(endpoints.mediaRequests.count, 1)
         XCTAssertEqual(state.stagedFiles, [phone: []])
+        XCTAssertEqual(state.draftStore[phone], "", "the caption went out with it")
+        XCTAssertNil(state.mediaSubmit.sendingChat)
     }
 
     func testRefusalNoticeFollowsTheConnection() async {
