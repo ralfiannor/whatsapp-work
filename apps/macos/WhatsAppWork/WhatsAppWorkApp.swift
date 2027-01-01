@@ -8,7 +8,6 @@ struct WhatsAppWorkApp: App {
     @StateObject private var state = AppState()
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @AppStorage(TranscriptTextSize.key) private var textSize = TranscriptTextSize.standard
-    @AppStorage("showMemberPanel") private var showMemberPanel = true
     private let responderActions = ResponderActionDispatcher()
 
     init() {
@@ -21,7 +20,7 @@ struct WhatsAppWorkApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: MainWindow.id) {
             RootView()
                 .environmentObject(state)
                 .frame(minWidth: 900, minHeight: 560)
@@ -79,9 +78,9 @@ struct WhatsAppWorkApp: App {
             // Replacing, not adding: the system's New Window opened a second
             // window on the same selection, draft and sheets.
             CommandGroup(replacing: .newItem) {
-                Button("New Chat…") { state.searchOpen = true }
+                WindowButton("New Chat…") { state.searchOpen = true }
                     .keyboardShortcut("n", modifiers: .command)
-                Button("New Note") {
+                WindowButton("New Note") {
                     state.openNotes()
                     state.notes.create()
                 }
@@ -92,7 +91,7 @@ struct WhatsAppWorkApp: App {
             }
             CommandGroup(after: .pasteboard) {
                 Divider()
-                Button("Search…") { state.searchOpen = true }
+                WindowButton("Search…") { state.searchOpen = true }
                     .keyboardShortcut("k", modifiers: .command)
             }
             CommandGroup(before: .toolbar) {
@@ -105,29 +104,28 @@ struct WhatsAppWorkApp: App {
                 Button("Default Text Size") { textSize = TranscriptTextSize.standard }
                     .keyboardShortcut("0", modifiers: .command)
                 Divider()
-                Button(showMemberPanel ? "Hide Group Members" : "Show Group Members") {
-                    showMemberPanel.toggle()
-                }
+                Button("Group Members / Contact Info") { state.sidePanelRequest += 1 }
                     .keyboardShortcut("m", modifiers: [.command, .shift])
+                    .disabled(state.selectedChat == nil)
                 Divider()
             }
             CommandMenu("Go") {
-                Button("All Chats") { Task { await state.applyFilter("all") } }
+                WindowButton("All Chats") { Task { await state.applyFilter("all") } }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("Unread") { Task { await state.applyFilter("unread") } }
+                WindowButton("Unread") { Task { await state.applyFilter("unread") } }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("Mentions") { Task { await state.applyFilter("mentions") } }
+                WindowButton("Mentions") { Task { await state.applyFilter("mentions") } }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("Inbox") { state.showInbox() }
+                WindowButton("Inbox") { state.showInbox() }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("Notes") { state.openNotes() }
+                WindowButton("Notes") { state.openNotes() }
                     .keyboardShortcut("5", modifiers: .command)
                 Divider()
-                Button("Next Unread") { Task { await state.jumpNextUnread() } }
+                WindowButton("Next Unread") { Task { await state.jumpNextUnread() } }
                     .keyboardShortcut("j", modifiers: .command)
-                Button("Next Chat") { state.selectAdjacentChat(1) }
+                WindowButton("Next Chat") { state.selectAdjacentChat(1) }
                     .keyboardShortcut(.downArrow, modifiers: [.command, .option])
-                Button("Previous Chat") { state.selectAdjacentChat(-1) }
+                WindowButton("Previous Chat") { state.selectAdjacentChat(-1) }
                     .keyboardShortcut(.upArrow, modifiers: [.command, .option])
             }
             CommandMenu("Chat") {
@@ -148,10 +146,10 @@ struct WhatsAppWorkApp: App {
                     state.toast = "wa.me links now open in WhatsApp Work"
                 }
                 Divider()
-                Button("Log Out (wipes local data)…") { state.confirmingLogout = true }
+                WindowButton("Log Out (wipes local data)…") { state.confirmingLogout = true }
             }
             CommandGroup(replacing: .help) {
-                Button("Keyboard Shortcuts") { state.shortcutsOpen = true }
+                WindowButton("Keyboard Shortcuts") { state.shortcutsOpen = true }
                     .keyboardShortcut("/", modifiers: .command)
                 Divider()
                 Link("WhatsApp Work on GitHub", destination: ProjectLinks.home)
@@ -160,6 +158,31 @@ struct WhatsAppWorkApp: App {
         }
         Settings {
             SettingsView(updater: state.updater).environmentObject(state)
+        }
+    }
+}
+
+/// The app keeps running, and notifying, with its window closed. A menu item
+/// that shows something must bring the window back first.
+enum MainWindow {
+    static let id = "main"
+    @MainActor static var isOpen = false
+}
+
+struct WindowButton: View {
+    let title: String
+    let action: () -> Void
+    @Environment(\.openWindow) private var openWindow
+
+    init(_ title: String, action: @escaping () -> Void) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View {
+        Button(title) {
+            if !MainWindow.isOpen { openWindow(id: MainWindow.id) }
+            action()
         }
     }
 }
@@ -306,7 +329,9 @@ struct RootView: View {
         } message: {
             Text("This Mac is unlinked from WhatsApp and its local message history and media cache are deleted. Your phone keeps everything; linking again re-syncs history.")
         }
+        .onDisappear { MainWindow.isOpen = false }
         .onAppear {
+            MainWindow.isOpen = true
             AppDelegate.state = state
             // Booting a test host would spawn a real core on the developer's
             // data dir, and orphan reclaim would kill the core of any running

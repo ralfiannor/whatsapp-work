@@ -200,7 +200,7 @@ struct ChatListView: View {
         }
         .onChange(of: state.selectedChat) { _, jid in
             guard let jid else { return }
-            let browsing = state.consumeSelectionBrowsing()
+            let browsing = state.consumeSelectionBrowsing(jid)
             Task {
                 await state.loadSelectedChat(jid)
                 if !browsing {

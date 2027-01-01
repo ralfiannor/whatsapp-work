@@ -20,7 +20,7 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
   "deployment"). A phone number with its country code starts a new chat.
 - A **Chat** menu with everything a chat's context menu has, a sheet of all
   keyboard shortcuts (`⌘/`), text size with `⌘+` `⌘−` `⌘0`, next and previous
-  chat with `⌥⌘↓` `⌥⌘↑`, and group members with `⇧⌘M`.
+  chat with `⌥⌘↓` `⌥⌘↑`, and group members or contact info with `⇧⌘M`.
 - Settings for text size, spacing, the member panel, Focus Mode, wa.me links
   and updates.
 - Contact info beside a direct chat: click the nick or the button in the
@@ -61,6 +61,10 @@ The IPC contract may break until 1.0 — `/healthz` reports the running version.
 - A transcript or member list that failed to load stayed empty or kept
   spinning. It now says so and offers **Try Again**.
 - Search results showed a message's asterisks and links as formatting.
+- Replying to the latest message, or writing a second line, no longer pushes
+  that message out of sight. New messages are followed reliably at the end of
+  a chat, and move nothing while you read further up.
+- Menu items such as New Chat bring the window back when it was closed.
 - Mention suggestions appear for names in any script, not only A–Z, and names
   starting with the typed letters come first. Completing a mention at the
   start of a line no longer joins it to the line above.

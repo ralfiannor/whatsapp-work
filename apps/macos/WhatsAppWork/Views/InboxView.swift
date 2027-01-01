@@ -73,19 +73,20 @@ struct InboxView: View {
     }
 
     private func list(_ inbox: Inbox) -> some View {
-        List(selection: $selected) {
+        let inputs = InboxRowInputs(state)
+        return List(selection: $selected) {
             if inbox.counts.total == 0 {
                 Label("Nothing needs your attention", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 4)
                     .selectionDisabled()
             }
-            section("Mentions", "at", IRCPalette.ownColor, inbox.mentions)
-            section("Work Groups", "briefcase", .orange, inbox.work_groups)
-            section("Direct", "person", .accentColor, inbox.direct_messages)
+            section("Mentions", "at", IRCPalette.ownColor, inbox.mentions, inputs)
+            section("Work Groups", "briefcase", .orange, inbox.work_groups, inputs)
+            section("Direct", "person", .accentColor, inbox.direct_messages, inputs)
             if !inbox.snoozed.isEmpty {
                 Section {
-                    ForEach(inbox.snoozed) { SnoozedRow(conversation: $0, state: state).selectionDisabled() }
+                    ForEach(inbox.snoozed) { SnoozedRow(conversation: $0, state: state, inputs: inputs).selectionDisabled() }
                 } header: {
                     Label("Snoozed · \(inbox.snoozed.count)", systemImage: "moon.zzz")
                         .foregroundStyle(.secondary)
@@ -93,14 +94,14 @@ struct InboxView: View {
             }
             if !inbox.starred_chats.isEmpty {
                 Section {
-                    ForEach(inbox.starred_chats) { StarredRow(chat: $0, state: state).selectionDisabled() }
+                    ForEach(inbox.starred_chats) { StarredRow(chat: $0, state: state, inputs: inputs).selectionDisabled() }
                 } header: {
                     Label("Starred, unread", systemImage: "star.fill").foregroundStyle(.yellow)
                 }
             }
             if !inbox.done_recent.isEmpty {
                 Section {
-                    ForEach(inbox.done_recent) { DoneRow(item: $0, state: state).selectionDisabled() }
+                    ForEach(inbox.done_recent) { DoneRow(item: $0, state: state, inputs: inputs).selectionDisabled() }
                 } header: {
                     Label("Done, last 7 days", systemImage: "checkmark.circle")
                         .foregroundStyle(.secondary)
@@ -122,10 +123,10 @@ struct InboxView: View {
 
     @ViewBuilder
     private func section(_ title: String, _ icon: String, _ tint: Color,
-                         _ items: [InboxConversation]) -> some View {
+                         _ items: [InboxConversation], _ inputs: InboxRowInputs) -> some View {
         if !items.isEmpty {
             Section {
-                ForEach(items) { ConversationRow(conversation: $0, state: state) }
+                ForEach(items) { ConversationRow(conversation: $0, state: state, inputs: inputs) }
             } header: {
                 Label("\(title) · \(items.count)", systemImage: icon).foregroundStyle(tint)
             }
@@ -156,11 +157,25 @@ struct InboxView: View {
     }
 }
 
+/// What an inbox row reads besides its item. The List rebuilds a row only
+/// when a stored value changes: without these, a name that arrived later or
+/// the turn of the day ("14:05", "until tomorrow") never reached it.
+struct InboxRowInputs: Equatable {
+    let namesVersion: Int
+    let today: Date
+
+    @MainActor init(_ state: AppState) {
+        namesVersion = state.contactNamesVersion
+        today = Calendar.current.startOfDay(for: Date())
+    }
+}
+
 /// One actionable conversation in the chat list's own dress: name, pending
 /// count, newest message. Done and Snooze act on the WHOLE conversation.
 struct ConversationRow: View {
     let conversation: InboxConversation
     let state: AppState
+    let inputs: InboxRowInputs
 
     private var isGroup: Bool { conversation.kind == "group" }
     private var name: String {
@@ -185,18 +200,20 @@ struct ConversationRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
+            .modifier(opensOnTap)
             HStack(alignment: .top, spacing: 4) {
-                Text(snippet)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Spacer(minLength: 4)
+                HStack(spacing: 0) {
+                    Text(snippet)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                }
+                .modifier(opensOnTap)
                 actionButtons
             }
         }
         .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .simultaneousGesture(TapGesture().onEnded { Self.open(conversation, in: state) })
         .contextMenu { menu }
         // Give assistive tech the button role and the same actions the
         // inline icons and the context menu offer.
@@ -206,6 +223,12 @@ struct ConversationRow: View {
         .accessibilityAction { Self.open(conversation, in: state) }
         .accessibilityAction(named: "Mark done", done)
         .accessibilityAction(named: "Snooze 1 hour") { snooze(until: AppState.snoozeOneHour) }
+    }
+
+    /// On the texts, never on the whole row: a simultaneous gesture there also
+    /// fires for the buttons, and Done opened the chat and marked it read.
+    private var opensOnTap: OpensOnTap {
+        OpensOnTap { Self.open(conversation, in: state) }
     }
 
     static func open(_ conversation: InboxConversation, in state: AppState) {
@@ -289,6 +312,7 @@ struct ConversationRow: View {
 struct SnoozedRow: View {
     let conversation: SnoozedConversation
     let state: AppState
+    let inputs: InboxRowInputs
 
     private var name: String {
         conversation.chat_name.isEmpty ? state.nameFor(conversation.chat_jid) : conversation.chat_name
@@ -314,6 +338,7 @@ struct SnoozedRow: View {
         .onTapGesture { Task { await state.open(conversation.chat_jid, source: .inbox) } }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
+        .accessibilityAction { Task { await state.open(conversation.chat_jid, source: .inbox) } }
         .accessibilityAction(named: "Wake") { Task { await state.wakeConversation(conversation.chat_jid) } }
     }
 }
@@ -322,6 +347,7 @@ struct SnoozedRow: View {
 struct StarredRow: View {
     let chat: Chat
     let state: AppState
+    let inputs: InboxRowInputs
 
     var body: some View {
         Button {
@@ -349,6 +375,7 @@ struct StarredRow: View {
 struct DoneRow: View {
     let item: InboxItem
     let state: AppState
+    let inputs: InboxRowInputs
 
     private var name: String { item.chat_name.isEmpty ? state.nameFor(item.chat_jid) : item.chat_name }
     private var text: String {
@@ -398,6 +425,17 @@ struct DoneRow: View {
                 quoted_text: nil, has_mention: item.has_mention, receipt_status: nil,
                 revoked: false, forwarded: nil, edited_ts: nil, raw_kind: nil,
                 media: nil, reactions: nil)
+    }
+}
+
+/// Simultaneous, so the click also selects the List row.
+private struct OpensOnTap: ViewModifier {
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded(action))
     }
 }
 

@@ -92,7 +92,7 @@ go run ./cmd/whatsapp-core --data-dir ./data
 | `⌘5` / `⌥⌘N` | Notes / new note |
 | `⇧⌘P` | Notes: toggle Markdown edit / preview |
 | `⇧⌘F` | Focus Mode toggle |
-| `⇧⌘M` | Show / hide group members |
+| `⇧⌘M` | Show / hide group members or contact info |
 | `⌘+` / `⌘−` / `⌘0` | Text size |
 | `R` `E` `D` `S` | On a selected message: reply, react, done, snooze |
 | `↩` / `⇧↩` | Send / new line |

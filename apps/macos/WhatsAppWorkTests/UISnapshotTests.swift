@@ -83,6 +83,91 @@ final class UISnapshotTests: XCTestCase {
               + "machine: \(median(machine))")
     }
 
+    /// Where the transcript stands after the things that used to move it.
+    /// Needs a real window and List, so it runs with the snapshots.
+    func testTranscriptKeepsItsPlace() async throws {
+        guard ProcessInfo.processInfo.environment["WW_UI_SNAPSHOTS"]?.isEmpty == false else {
+            throw XCTSkip("Set WW_UI_SNAPSHOTS to test the transcript in a window")
+        }
+        let state = try await openState(chat: Fixture.group)
+        state.messagesByChat[Fixture.group] = Fixture.manyMessages(120)
+        let window = makeWindow(NSHostingView(rootView: RootView().environmentObject(state)), size: Self.regular)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .seconds(1.5))
+        let clip = try XCTUnwrap(Self.transcriptClip(in: window), "no transcript scroll view")
+        func belowViewport() -> CGFloat { (clip.documentView?.frame.height ?? 0) - clip.bounds.maxY }
+
+        XCTAssertLessThan(belowViewport(), 40, "a chat opens on its latest message")
+
+        state.messagesByChat[Fixture.group]?.append(Fixture.lateMessage)
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertLessThan(belowViewport(), 40, "at the end, a new message is followed")
+
+        let shortViewport = clip.bounds.height
+        state.setReply(Fixture.lateMessage, for: Fixture.group)
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertLessThan(clip.bounds.height, shortViewport, "the reply banner takes room")
+        XCTAssertLessThan(belowViewport(), 40, "the message being answered stays in sight")
+
+        state.pendingAnchor = .init(chatJID: Fixture.group, messageID: "FIXTURE10040")
+        state.messagesByChat[Fixture.group]?.removeFirst()
+        try await Task.sleep(for: .seconds(0.8))
+        XCTAssertGreaterThan(belowViewport(), 500, "jumped to an older message")
+        let place = clip.bounds.minY
+        state.messagesByChat[Fixture.group]?.append(Fixture.laterMessage)
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertEqual(clip.bounds.minY, place, accuracy: 2, "reading history, a new message moves nothing")
+    }
+
+    /// Real clicks on an inbox row: its text opens the chat, its buttons do
+    /// not (they once did both, and Done sent read receipts).
+    func testInboxDoneDoesNotOpenTheChat() async throws {
+        guard ProcessInfo.processInfo.environment["WW_UI_SNAPSHOTS"]?.isEmpty == false else {
+            throw XCTSkip("Set WW_UI_SNAPSHOTS to click in a window")
+        }
+        let state = try await openState(chat: nil)
+        state.showInbox()
+        await state.refreshInbox()
+        let window = makeWindow(NSHostingView(rootView: RootView().environmentObject(state)), size: Self.regular)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .seconds(1.2))
+
+        // Positions in 32-inbox.png; skipped, not failed, when they move.
+        try await click(window, x: 246, fromTop: 127)
+        guard state.toast != nil else { throw XCTSkip("Done is not where 32-inbox.png had it") }
+        XCTAssertNil(state.selectedChat, "Done must not open the chat")
+        try await click(window, x: 90, fromTop: 128)
+        XCTAssertEqual(state.selectedChat, Fixture.group, "the text opens it")
+    }
+
+    private func click(_ window: NSWindow, x: CGFloat, fromTop y: CGFloat) async throws {
+        let height = window.contentView?.bounds.height ?? 0
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: NSPoint(x: x, y: height - y), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        }
+        // A List tracks the mouse in its own loop: the release must be queued
+        // before the press is delivered.
+        NSApp.postEvent(try event(.leftMouseUp), atStart: false)
+        window.sendEvent(try event(.leftMouseDown))
+        try await Task.sleep(for: .seconds(0.8))
+    }
+
+    /// The transcript's clip view: the largest scroll view in the window.
+    private static func transcriptClip(in window: NSWindow) -> NSClipView? {
+        var found: [NSScrollView] = []
+        var stack = [window.contentView].compactMap { $0 }
+        while let view = stack.popLast() {
+            if let scroll = view as? NSScrollView { found.append(scroll) }
+            stack.append(contentsOf: view.subviews)
+        }
+        return found.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }?.contentView
+    }
+
     // MARK: scenes
 
     private func renderLogin(into folder: URL) async throws {
@@ -436,6 +521,7 @@ private enum Fixture {
     }
 
     static let lateMessage = message(10_500, group, ben, 5, "One more thing: the window moved to 15:00.")
+    static let laterMessage = message(10_501, group, ann, 2, "Noted.")
 
     static let directMessages: [Message] = [
         message(201, ann, ann, day + 500, "Did the invoice go out?"),

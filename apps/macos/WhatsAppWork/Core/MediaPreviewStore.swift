@@ -48,6 +48,11 @@ final class MediaPreviewStore: ObservableObject {
         missing.insert(rowID)
     }
 
+    /// The core answers again: what failed while it was down may load now.
+    func retryMissing() {
+        if !missing.isEmpty { missing = [] }
+    }
+
     /// Chat switch: bound decoded-image RAM per chat.
     func removeAllImages() {
         guard !images.isEmpty else { return }

@@ -785,7 +785,14 @@ actor APIClient {
                               body: try JSONEncoder().encode(B(done: false, since: since)))
     }
 
-    /// Defers a conversation until an absolute unix timestamp (0 = wake it).
+    /// Ends a conversation's snooze and those of its single messages.
+    func wakeChat(jid: String) async throws {
+        struct B: Codable { let until: Int64; let messages: Bool }
+        _ = try await request("POST", "chats/\(jid)/snooze",
+                              body: try JSONEncoder().encode(B(until: 0, messages: true)))
+    }
+
+    /// Defers a conversation until an absolute unix timestamp (0 clears that).
     func setChatSnooze(jid: String, until: Int64) async throws {
         struct B: Codable { let until: Int64 }
         _ = try await request("POST", "chats/\(jid)/snooze", body: try JSONEncoder().encode(B(until: until)))

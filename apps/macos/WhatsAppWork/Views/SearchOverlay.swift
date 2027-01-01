@@ -104,7 +104,11 @@ struct SearchOverlay: View {
                     } else {
                         Task {
                             await search()
-                            if answered == trimmedQuery, let first = flatRows.first { open(first) }
+                            guard answered == trimmedQuery, let first = flatRows.first else { return }
+                            // Nobody has seen this row yet, so it must not
+                            // turn an order number into a chat.
+                            if case .number = first, !trimmedQuery.hasPrefix("+") { return }
+                            open(first)
                         }
                     }
                 }

@@ -42,13 +42,14 @@ final class AppState: ObservableObject {
         }
     }
     /// Marks exactly one upcoming selection-change observation as j/k-style
-    /// preview browsing so the List observer skips the read commit.
-    private var selectionBrowsing = false
-    func markSelectionBrowsing() { selectionBrowsing = true }
-    func consumeSelectionBrowsing() -> Bool {
-        let browsing = selectionBrowsing
-        selectionBrowsing = false
-        return browsing
+    /// preview browsing so the List observer skips the read commit. Bound to
+    /// its chat: with the list off screen nobody consumes the mark, and a
+    /// leftover one swallowed the read of the next chat clicked.
+    private var selectionBrowsing: String?
+    func markSelectionBrowsing(_ chat: String) { selectionBrowsing = chat }
+    func consumeSelectionBrowsing(_ chat: String) -> Bool {
+        defer { selectionBrowsing = nil }
+        return selectionBrowsing == chat
     }
     @Published var messagesByChat: [String: [Message]] = [:]
     /// Advances only after the selected chat's newly fetched page has decoded
@@ -98,6 +99,9 @@ final class AppState: ObservableObject {
     @Published private var replyStore = ChatReplyStore()
     @Published var searchOpen = false
     @Published var shortcutsOpen = false
+    /// Bump to show or hide what stands beside the transcript (⇧⌘M): only the
+    /// transcript knows whether that is a column or a popover right now.
+    @Published var sidePanelRequest = 0
     /// Log Out wipes the whole local history and media cache: every entry
     /// point asks first (RootView presents the confirmation).
     @Published var confirmingLogout = false
@@ -488,6 +492,8 @@ final class AppState: ObservableObject {
                     let response = try await capturedClient.messages(chat: chat)
                     guard self.isCurrentRefreshClient(capturedClient) else { return .cancelled }
                     self.mergeMessages(response.messages, into: chat)
+                    self.failedPages.remove(chat)
+                    self.mediaPreviews.retryMissing()
                     pageOutcome = .completed
                 } catch {
                     pageOutcome = Task.isCancelled ? .cancelled : .failed
@@ -1890,7 +1896,7 @@ final class AppState: ObservableObject {
         switchOpenedChat(to: chat)
         // Only a real change reaches the List's observer: a mark left behind
         // by re-opening the same chat would swallow the next click's read.
-        if selectedChat != chat { markSelectionBrowsing() }
+        if selectedChat != chat { markSelectionBrowsing(chat) }
         selectedChat = chat
         await loadPreview(request)
     }
@@ -1940,6 +1946,8 @@ final class AppState: ObservableObject {
             $0.chatKey == request.chatJID ? $0 : nil
         }
         guard let client = runtimeClient, isCurrentRefreshClient(client) else {
+            // The core is down: say so. The reconnect loads the page.
+            if messagesByChat[request.chatJID] == nil { failedPages.insert(request.chatJID) }
             finishChatSwitchFetch(requestMeasurement, outcome: .cancelled)
             return
         }
@@ -2077,11 +2085,15 @@ final class AppState: ObservableObject {
             openNotes()
             return true
         }
+        let chat = chats[next].jid
         // At the end of the list nothing changes, and a leftover mark would
         // swallow the next click's read.
-        if selectedChat != chats[next].jid {
-            markSelectionBrowsing()
-            selectedChat = chats[next].jid
+        if selectedChat != chat {
+            markSelectionBrowsing(chat)
+            selectedChat = chat
+            // The list's observer loads too, but the list may not be on
+            // screen (inbox tab); the coordinator merges the two.
+            Task { await loadSelectedChat(chat) }
         }
         return true
     }
@@ -2764,19 +2776,19 @@ final class AppState: ObservableObject {
     private var localPreviewTail: Task<Void, Never>?
 
     private func loadLocalPreview(_ message: Message) async {
-        guard let client = apiClient, let captured = runtimeClient, selectedChat == message.chat_jid,
-              mediaPreviews.images[message.id] == nil,
+        guard selectedChat == message.chat_jid, mediaPreviews.images[message.id] == nil,
               !mediaPreviews.loading.contains(message.id) else { return }
-        let data = (try? await client.mediaData(rowID: message.id))?.0
-        guard !Task.isCancelled, isCurrentRefreshClient(captured), selectedChat == message.chat_jid else { return }
+        let captured = runtimeClient
         var decoded: DecodedImage?
-        if let data {
+        if let client = apiClient, let data = (try? await client.mediaData(rowID: message.id))?.0 {
             decoded = await Task.detached(priority: .utility) {
                 Self.downsampledImage(data: data, maxPixel: 480)
             }.value
-            guard isCurrentRefreshClient(captured), selectedChat == message.chat_jid else { return }
         }
-        if let decoded {
+        guard !Task.isCancelled, selectedChat == message.chat_jid else { return }
+        // No answer, or one from a core that is gone: the click-to-load
+        // button. An empty box would wait for a load nobody starts.
+        if let decoded, let captured, isCurrentRefreshClient(captured) {
             mediaPreviews.store(decoded, for: message.id)
         } else {
             mediaPreviews.markMissing(message.id)
@@ -3107,10 +3119,22 @@ final class AppState: ObservableObject {
     func wakeConversation(_ jid: String) async {
         do {
             guard let api else { throw CoreError.notRunning }
-            try await api.setChatSnooze(jid: jid, until: 0)
+            try await api.wakeChat(jid: jid)
             await refreshInbox()
         } catch {
             toast = "Couldn't wake it: \(error.localizedDescription)"
+        }
+    }
+
+    /// Undoes a conversation snooze: messages snoozed one by one before it
+    /// keep their own time.
+    private func clearConversationSnooze(_ jid: String) async {
+        do {
+            guard let api else { throw CoreError.notRunning }
+            try await api.setChatSnooze(jid: jid, until: 0)
+            await refreshInbox()
+        } catch {
+            toast = "Couldn't undo: \(error.localizedDescription)"
         }
     }
 
@@ -3120,7 +3144,7 @@ final class AppState: ObservableObject {
         do {
             try await api.setChatSnooze(jid: conv.chat_jid, until: until)
             showToast("\(conversationLabel(conv)) snoozed until \(DisplayDate.upcoming(until))") { [weak self] in
-                await self?.wakeConversation(conv.chat_jid)
+                await self?.clearConversationSnooze(conv.chat_jid)
             }
             await refreshInbox()
             return true

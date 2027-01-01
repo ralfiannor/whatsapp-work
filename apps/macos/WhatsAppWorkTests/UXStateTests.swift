@@ -47,8 +47,13 @@ final class UXStateTests: XCTestCase {
         XCTAssertTrue(snoozed)
         try XCTUnwrap(state.toastAction).perform()
 
-        let body = try await waitForRequest("/chats/\(Self.chat)/snooze", number: 2)
-        XCTAssertEqual((body["until"] as? NSNumber)?.int64Value, 0)
+        let undo = try await waitForRequest("/chats/\(Self.chat)/snooze", number: 2)
+        XCTAssertEqual((undo["until"] as? NSNumber)?.int64Value, 0)
+        XCTAssertNil(undo["messages"], "messages snoozed one by one before keep their own time")
+
+        await state.wakeConversation(Self.chat)
+        let wake = try await waitForRequest("/chats/\(Self.chat)/snooze", number: 3)
+        XCTAssertEqual(wake["messages"] as? Bool, true)
     }
 
     @MainActor
@@ -103,6 +108,54 @@ final class UXStateTests: XCTestCase {
         XCTAssertEqual(state.selectedChat, state.chats[2].jid)
         _ = state.selectAdjacentChat(-1)
         XCTAssertEqual(state.selectedChat, state.chats[1].jid)
+    }
+
+    /// From the inbox tab the chat list is not on screen, and it was the only
+    /// one to load the chat: the transcript stayed on "Loading messages…".
+    @MainActor
+    func testMovingToAChatLoadsItWithoutTheChatListOnScreen() async throws {
+        let state = try makeState()
+        state.chats = [Self.listed(Self.chat)]
+        state.sidebarTab = .inbox
+        state.selectAdjacentChat(1)
+        for _ in 0..<200 where state.messagesByChat[Self.chat] == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(state.messagesByChat[Self.chat])
+    }
+
+    /// Browsing with ⌥⌘↓ marks nothing read, but only that one chat.
+    @MainActor
+    func testBrowsingMarkBelongsToOneChat() throws {
+        let state = try makeState()
+        state.markSelectionBrowsing(Self.chat)
+        XCTAssertFalse(state.consumeSelectionBrowsing("254700000002@s.whatsapp.net"))
+        XCTAssertFalse(state.consumeSelectionBrowsing(Self.chat), "consumed, whoever it was for")
+        state.markSelectionBrowsing(Self.chat)
+        XCTAssertTrue(state.consumeSelectionBrowsing(Self.chat))
+    }
+
+    /// Without a core there is no answer to wait for.
+    @MainActor
+    func testWithoutACoreNothingKeepsLoading() async {
+        let state = AppState()
+        state.selectedChat = Self.chat
+        await state.loadSelectedChat(Self.chat)
+        XCTAssertTrue(state.failedPages.contains(Self.chat))
+
+        let photo = Message(id: 7, message_id: "m7", chat_jid: Self.chat, sender_jid: Self.chat, from_me: false,
+                            timestamp: 1_700_000_000, kind: "image", has_mention: false, revoked: false,
+                            media: MessageMedia(id: "p", kind: "image", mime: "image/jpeg", size: 10,
+                                                state: "downloaded"))
+        await state.showLocalPreview(photo)
+        XCTAssertEqual(state.mediaPreviews.missing, [7], "a button to click, not an empty box")
+        state.mediaPreviews.retryMissing()
+        XCTAssertTrue(state.mediaPreviews.missing.isEmpty)
+    }
+
+    private static func listed(_ jid: String) -> Chat {
+        Chat(jid: jid, kind: "direct", display_name: "Sample AC Service",
+             unread_count: 0, mentioned_unread: 0, is_pinned: false, is_muted: false)
     }
 
     @MainActor

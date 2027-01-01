@@ -124,7 +124,7 @@ struct ShortcutsView: View {
                 ("⌘K  ⌘F", "Search"), ("⌘N", "New chat"), ("⌥⌘N", "New note"), ("⌘J", "Next unread chat"),
                 ("⌥⌘↓  ⌥⌘↑", "Next, previous chat"), ("⌘1  ⌘2  ⌘3", "All, unread, mentions"),
                 ("⌘4", "Work inbox"), ("⌘5", "Notes"), ("⇧⌘F", "Focus Mode"),
-                ("⌘+  ⌘−  ⌘0", "Text size"), ("⇧⌘M", "Group members"),
+                ("⌘+  ⌘−  ⌘0", "Text size"), ("⇧⌘M", "Members, contact info"),
             ]),
             ("Chat list", [("J  K", "Next, previous chat"), ("↩", "Mark as read")]),
         ],

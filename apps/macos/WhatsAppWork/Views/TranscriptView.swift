@@ -20,6 +20,7 @@ struct TranscriptView: View {
     @State private var showsContact = false
     /// Narrow windows: the same panel in a popover.
     @State private var showsPanelPopover = false
+    @State private var popoverClosedAt = Date.distantPast
 
     /// Below this width a side panel would squeeze the message text into a
     /// column of a few words.
@@ -144,7 +145,9 @@ struct TranscriptView: View {
                 showsContact = true
             }
         }
+        .onChange(of: state.sidePanelRequest) { _, _ in toggleSidePanel(hasRoomForPanel: hasRoomForPanel) }
         .onChange(of: hasRoomForPanel) { _, _ in showsPanelPopover = false }
+        .onChange(of: showsPanelPopover) { _, shown in if !shown { popoverClosedAt = Date() } }
     }
 
     private var sidePanel: some View {
@@ -237,18 +240,24 @@ struct TranscriptView: View {
         .padding(.horizontal, 12).padding(.vertical, 7)
     }
 
+    private func toggleSidePanel(hasRoomForPanel: Bool) {
+        if !hasRoomForPanel {
+            // The click on the button has already closed an open popover.
+            guard Date().timeIntervalSince(popoverClosedAt) > 0.3 else { return }
+            showsPanelPopover.toggle()
+        } else if isGroup {
+            showMemberPanel.toggle()
+        } else {
+            showsContact.toggle()
+        }
+    }
+
     private func panelButton(hasRoomForPanel: Bool) -> some View {
         let shown = hasRoomForPanel ? (isGroup ? showMemberPanel : showsContact) : showsPanelPopover
         let icon = isGroup ? "person.2" : "person.crop.circle"
         let what = isGroup ? "members" : "contact info"
         return Button {
-            if !hasRoomForPanel {
-                showsPanelPopover.toggle()
-            } else if isGroup {
-                showMemberPanel.toggle()
-            } else {
-                showsContact.toggle()
-            }
+            toggleSidePanel(hasRoomForPanel: hasRoomForPanel)
         } label: {
             Image(systemName: shown ? icon + ".fill" : icon)
                 .foregroundStyle(shown ? Color.accentColor : .secondary)
@@ -256,7 +265,7 @@ struct TranscriptView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help((shown ? "Hide " : "Show ") + what + (isGroup ? " (⇧⌘M)" : ""))
+        .help((shown ? "Hide " : "Show ") + what + " (⇧⌘M)")
         .accessibilityLabel(isGroup ? "Members panel" : "Contact info panel")
         .accessibilityValue(shown ? "shown" : "hidden")
         .popover(isPresented: $showsPanelPopover, arrowEdge: .bottom) {
@@ -303,8 +312,7 @@ private struct MessageList: View, Equatable {
     @State private var loadingOlder = false
     @State private var atBottom = true
     /// The newest message when others began to arrive below the reader; nil
-    /// while nothing new is waiting. Cleared by the scroll position, not by
-    /// the bottom row appearing: the List re-creates that row on updates.
+    /// while nothing new is waiting.
     @State private var seenThrough: Int64?
     @State private var jumping = false
     @State private var flashID: Int64?
@@ -377,13 +385,10 @@ private struct MessageList: View, Equatable {
                         .tag(m.id)
                         .id(m.id)
                     }
-                    // Bottom sentinel: visible == user is at the latest
-                    // messages; drives auto-scroll and the jump button.
+                    // Scroll target for "the latest message".
                     Color.clear
                         .frame(height: 1)
                         .id("bottom")
-                        .onAppear { atBottom = true }
-                        .onDisappear { atBottom = false }
                 }
             }
             .listStyle(.plain)
@@ -391,7 +396,10 @@ private struct MessageList: View, Equatable {
             // a sentinel row's onAppear (which never fires on macOS).
             .background(
                 TopPagingMonitor(chatJID: chatJID, bridge: scrollBridge,
-                                 onNearBottom: { if seenThrough != nil { seenThrough = nil } },
+                                 onBottomChange: { isAtBottom in
+                                     atBottom = isAtBottom
+                                     if isAtBottom { seenThrough = nil }
+                                 },
                                  onReachTop: { await automaticTopPaging(proxy) })
             )
             .focused($listFocused)
@@ -464,6 +472,7 @@ private struct MessageList: View, Equatable {
                 snoozeFor = nil
                 reactFor = nil
                 seenThrough = nil
+                atBottom = true // until the scroll monitor says otherwise
                 // The list outlives chat switches: reading history in one
                 // chat must not leave the next one parked mid-transcript.
                 showLatestUnlessAnchored(proxy)
@@ -1275,6 +1284,7 @@ struct ComposerBar: View {
         mentionPrefix = prefix
         if !mentionActive {
             mentionActive = true
+            mentionIndex = 0 // an empty "@" twice changes no prefix
         }
         if mentionMembers.isEmpty {
             let chat = chatJID
