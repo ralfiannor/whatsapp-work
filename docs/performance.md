@@ -917,3 +917,21 @@ The budget is 100 ms, so a beginning shared by more than about a sixth of all
 messages exceeds it. Typing on now cancels the running query: the same
 605 ms search returned 21 ms after it started when cancelled at 20 ms, so it
 no longer delays the next one. Not measured on a real account.
+
+## SQLite driver v1.64.0 — 2027-01-01
+
+Machine: Linux, 4 cores, Go 1.26.12, other work running. 12,000 synthetic
+messages, `-benchtime 0.25s`, three rounds per version in turn; lowest and
+highest round. Both versions carry SQLite 3.54.1.
+
+| Benchmark | `modernc.org/sqlite` v1.61.0 | v1.64.0 |
+|---|---:|---:|
+| `InsertMessagesBatch`, 500 rows | 51.5–52.9 ms | 38.4–40.7 ms |
+| `InsertMessagesRedeliver`, 500 known rows | 16.9–17.7 ms | 13.2–15.9 ms |
+| `ListMessagesPage` | 0.87 ms | 0.66 ms |
+| `SearchFTS` | 1.33–1.34 ms | 0.95–0.98 ms |
+| `ChatsPage` | 0.10–0.12 ms | 0.09 ms |
+| `Inbox` | 2.64–2.68 ms | 1.72–1.86 ms |
+
+`modernc.org/libc` must be the version the driver's own `go.mod` names
+(v1.80.1 here): `go get -u` moves it past that, as it had for v1.61.0.
