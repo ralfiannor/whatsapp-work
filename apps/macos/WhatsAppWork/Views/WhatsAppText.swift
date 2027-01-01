@@ -136,6 +136,13 @@ func styledWhatsAppRuns(_ raw: String, style: WAStyle = []) -> [WARun] {
     }
 }
 
+/// The text without its formatting marks, for one-line previews: "*Reminder*"
+/// reads "Reminder" there, as it does in the transcript.
+func plainWhatsAppText(_ raw: String) -> String {
+    guard raw.contains(where: { "*_~`".contains($0) }) else { return raw }
+    return styledWhatsAppRuns(raw).map(\.text).joined()
+}
+
 /// Renders message body text with WhatsApp formatting and clickable links.
 ///
 /// Perf: NSDataDetector init is expensive (regex + locale data) and List

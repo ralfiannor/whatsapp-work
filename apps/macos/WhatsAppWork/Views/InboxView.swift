@@ -250,7 +250,7 @@ struct ConversationRow: View {
     private var snippet: String {
         let body: String
         if let text = conversation.last_text, !text.isEmpty {
-            body = state.resolveBareMentionTokens(in: text)
+            body = state.previewLine(text)
         } else {
             body = MediaText.label(kind: conversation.last_kind)
         }
@@ -380,7 +380,7 @@ struct DoneRow: View {
     private var name: String { item.chat_name.isEmpty ? state.nameFor(item.chat_jid) : item.chat_name }
     private var text: String {
         guard let text = item.text, !text.isEmpty else { return MediaText.label(kind: item.kind ?? "") }
-        return state.resolveBareMentionTokens(in: text)
+        return state.previewLine(text)
     }
 
     var body: some View {

@@ -116,6 +116,14 @@ final class WhatsAppTextTests: XCTestCase {
         XCTAssertTrue(IRCLineText.hasText(row), "a deleted photo still says so")
     }
 
+    func testPreviewsDropTheMarksAndNothingElse() {
+        XCTAssertEqual(plainWhatsAppText("*Reminder:* run `cleanup_jobs` _*today*_"),
+                       "Reminder: run cleanup_jobs today")
+        for literal in ["2 * 3 * 4", "snake_case_name", "https://example.com/a_b_c", "*cut off prev", "plain"] {
+            XCTAssertEqual(plainWhatsAppText(literal), literal)
+        }
+    }
+
     func testFormatsCombine() {
         XCTAssertEqual(styledWhatsAppRuns("a *b _c ~d~_* `*e*`"), [
             WARun(text: "a ", style: []), WARun(text: "b ", style: .bold),

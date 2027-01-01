@@ -310,6 +310,7 @@ private struct MessageList: View, Equatable {
 
     @EnvironmentObject private var state: AppState
     @State private var loadingOlder = false
+    /// Shows or hides the jump button; `scrollBridge.isAtBottom` decides.
     @State private var atBottom = true
     /// The newest message when others began to arrive below the reader; nil
     /// while nothing new is waiting.
@@ -445,7 +446,7 @@ private struct MessageList: View, Equatable {
             // a busy group must not make the transcript swim).
             .onChange(of: messages.last?.id) { old, _ in
                 // Negative ids are messages just sent from here: always show.
-                if atBottom || (messages.last?.id ?? 0) < 0 {
+                if scrollBridge.isAtBottom || (messages.last?.id ?? 0) < 0 {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 } else if seenThrough == nil {
                     seenThrough = old
@@ -533,7 +534,7 @@ private struct MessageList: View, Equatable {
 
     /// Opens on the latest messages. `defaultScrollAnchor(.bottom)` does not
     /// position a macOS 14 List, and the bottom-follow in onChange(of:
-    /// last id) only runs while `atBottom` — stale after a chat switch.
+    /// last id) only runs at the end of the transcript.
     private func showLatestUnlessAnchored(_ proxy: ScrollViewProxy) {
         guard state.pendingAnchor?.chatJID != chatJID else { return }
         atBottom = true
@@ -995,7 +996,7 @@ struct ComposerBar: View {
     }
 
     private static func quoteText(_ message: Message, in state: AppState) -> String {
-        if let text = message.text, !text.isEmpty { return state.resolveBareMentionTokens(in: text) }
+        if let text = message.text, !text.isEmpty { return state.previewLine(text) }
         return message.media.map { MediaText.label(kind: $0.kind, filename: $0.filename) } ?? ""
     }
 
@@ -1423,7 +1424,7 @@ struct MessageBubble: View, Equatable {
             nick = state.ircNick(for: m)
             nickColorKey = m.from_me ? "" : state.nickColorKey(for: m.sender_jid)
             if let quoted = m.quoted_text, !quoted.isEmpty {
-                quote = state.resolveBareMentionTokens(in: quoted)
+                quote = state.previewLine(quoted)
                 replyAuthor = state.nameFor(m.reply_to_sender ?? "")
             } else {
                 quote = nil

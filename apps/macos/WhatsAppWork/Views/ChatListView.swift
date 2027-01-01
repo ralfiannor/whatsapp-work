@@ -165,7 +165,7 @@ struct ChatListView: View {
             // build every loaded row on every update just to read its tag.
             ForEach(state.chats) { chat in
                 ChatRow(chat: chat,
-                        preview: state.resolveBareMentionTokens(in: chat.last_preview ?? ""),
+                        preview: state.previewLine(chat.last_preview ?? ""),
                         nickKey: chat.kind == "group" ? "" : state.nickColorKey(for: chat.jid),
                         focus: state.focusMode,
                         today: today,

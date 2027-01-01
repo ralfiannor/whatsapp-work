@@ -1739,6 +1739,11 @@ final class AppState: ObservableObject {
         return map
     }
 
+    /// Message text as chat rows, quotes, the inbox and notifications show it.
+    func previewLine(_ text: String) -> String {
+        resolveBareMentionTokens(in: plainWhatsAppText(text))
+    }
+
     /// Replaces "@<number>" tokens with "@Name" where the contact directory
     /// knows the number. Tokens that stay unknown are left untouched.
     func resolveBareMentionTokens(in text: String) -> String {
@@ -3521,7 +3526,7 @@ final class AppState: ObservableObject {
         let content = UNMutableNotificationContent()
         content.title = chat.display_name.isEmpty ? nameFor(chat.jid) : chat.display_name
         let text = previewText(for: m)
-        content.body = text.isEmpty ? "New message" : resolveBareMentionTokens(in: text)
+        content.body = text.isEmpty ? "New message" : previewLine(text)
         content.userInfo = [Self.notificationChatKey: m.chat_jid]
         notificationSink(UNNotificationRequest(identifier: m.message_id, content: content, trigger: nil))
     }

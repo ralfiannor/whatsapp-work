@@ -220,7 +220,7 @@ struct SearchOverlay: View {
     }
 
     private func chatSubtitle(_ chat: Chat) -> String? {
-        let preview = state.resolveBareMentionTokens(in: chat.last_preview ?? "")
+        let preview = state.previewLine(chat.last_preview ?? "")
         return [DisplayDate.list(chat.last_message_ts ?? 0), preview]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }

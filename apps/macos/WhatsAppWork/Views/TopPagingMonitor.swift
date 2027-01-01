@@ -20,6 +20,10 @@ enum TopPagingThreshold {
 final class TranscriptScrollBridge {
     fileprivate weak var probe: TopPagingMonitor.ProbeView?
 
+    /// Is the latest message in sight right now? Decisions ask here: a copy
+    /// kept in view state is a turn behind.
+    var isAtBottom: Bool { probe?.atBottom ?? true }
+
     func holdPositionForPrepend() {
         probe?.holdBottomDistance()
     }
@@ -182,7 +186,13 @@ struct TopPagingMonitor: NSViewRepresentable {
             let nowAtBottom = documentHeight - clip.bounds.maxY < Self.bottomTolerance
             if nowAtBottom != atBottom {
                 atBottom = nowAtBottom
-                onBottomChange(nowAtBottom)
+                // Next turn: a jump to a message scrolls in the middle of
+                // SwiftUI's own update, and what the callback writes to view
+                // state there does not arrive.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.onBottomChange(self.atBottom)
+                }
             }
             let atTop = clip.bounds.minY <= TopPagingThreshold.atTopBound(visibleHeight: clip.bounds.height)
             guard atTop else {

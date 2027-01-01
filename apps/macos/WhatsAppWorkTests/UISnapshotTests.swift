@@ -122,6 +122,13 @@ final class UISnapshotTests: XCTestCase {
         try await Task.sleep(for: .seconds(0.6))
         XCTAssertEqual(clip.bounds.minY, place, accuracy: 2,
                        "reading history, a new message moves nothing. Moved by:\n" + moves.report)
+
+        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: clip.bounds.minY + belowViewport()))
+        try await Task.sleep(for: .seconds(0.4))
+        XCTAssertTrue(probe.atBottom, "the monitor saw the reader come back")
+        state.messagesByChat[Fixture.group]?.append(Fixture.latestMessage)
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertLessThan(belowViewport(), 40, "back at the end, new messages are followed again")
     }
 
     /// Real clicks on an inbox row: its text opens the chat, its buttons do
@@ -563,6 +570,7 @@ private enum Fixture {
 
     static let lateMessage = message(10_500, group, ben, 5, "One more thing: the window moved to 15:00.")
     static let laterMessage = message(10_501, group, ann, 2, "Noted.")
+    static let latestMessage = message(10_502, group, ben, 1, "See you there.")
 
     static let directMessages: [Message] = [
         message(201, ann, ann, day + 500, "Did the invoice go out?"),
