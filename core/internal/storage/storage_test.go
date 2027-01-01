@@ -370,6 +370,44 @@ func TestSearchFTS(t *testing.T) {
 	}
 }
 
+// The client searches while the user types: an unfinished last word has to
+// find its messages, and nothing typed may turn into an FTS5 syntax error.
+func TestSearchMatchesUnfinishedLastWord(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	jid := "a@s.whatsapp.net"
+	if err := st.EnsureChat(ctx, chat(jid, core.KindDirect, "A")); err != nil {
+		t.Fatal(err)
+	}
+	for i, text := range []string{"the deployment on staging failed", "depot is closed"} {
+		m := msg(fmt.Sprintf("m%d", i), jid, jid, false, int64(1700000000+i), text)
+		if _, err := st.InsertMessage(ctx, &m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for query, want := range map[string]int{
+		"deplo":              1,
+		"dep":                2,
+		"staging deplo":      1,
+		"deplo staging":      0, // only the last word is unfinished
+		"de":                 0, // too short: would match half the history
+		"ploy":               0,
+		`"""`:                0,
+		"***":                0,
+		"---":                0,
+		"dep*":               2,
+		`deplo" OR "closed`:  0,
+		"deplo NEAR(staging": 0,
+	} {
+		hits, err := st.SearchMessages(ctx, query, 10)
+		if err != nil {
+			t.Errorf("%q: %v", query, err)
+		} else if len(hits) != want {
+			t.Errorf("%q: %d hits, want %d", query, len(hits), want)
+		}
+	}
+}
+
 func TestMessageEditUpdatesFTS(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()

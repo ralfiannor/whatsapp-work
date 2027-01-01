@@ -170,7 +170,9 @@ GET /search?q=deployment%20staging&limit=25
         "contacts":[{"jid":"…","full_name":"…"}]}
 ```
 
-FTS5 under the hood: terms are ANDed; exact-token matching (no prefix search in v0.1).
+FTS5 under the hood: terms are ANDed and match whole words, except that the
+last word also matches as a prefix once it has three letters, so a search
+works while it is being typed.
 Chats/contacts matched by substring on display name.
 
 ### Media (on-demand)

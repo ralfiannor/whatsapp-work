@@ -142,6 +142,21 @@ func BenchmarkSearchFTS(b *testing.B) {
 	}
 }
 
+// BenchmarkSearchFTSPrefix is the same search before the last word is typed
+// to its end, as every keystroke in the search panel sends it.
+func BenchmarkSearchFTSPrefix(b *testing.B) {
+	st, _ := seedBenchFixture(b)
+	ctx := context.Background()
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		hits, err := st.SearchMessages(ctx, "deployment sta", 25)
+		if err != nil || len(hits) == 0 {
+			b.Fatalf("hits=%d err=%v", len(hits), err)
+		}
+	}
+}
+
 // BenchmarkChatsPage is the chat-list query cost.
 func BenchmarkChatsPage(b *testing.B) {
 	st, _ := seedBenchFixture(b)

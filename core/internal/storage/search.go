@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ralfiannor/whatsapp-work/internal/core"
 )
@@ -47,14 +48,22 @@ func (s *Store) SearchMessages(ctx context.Context, query string, limit int) (hi
 	return hits, rows.Err()
 }
 
+// minPrefixRunes is the shortest last word that also matches as a prefix. Two
+// letters match so many messages that ranking them takes 150 ms and more.
+const minPrefixRunes = 3
+
+// buildMatchQuery quotes every term, so user input never reaches the FTS5
+// query syntax. The last word is matched as a prefix: the client searches
+// while the user types, and "deplo" has to find "deployment".
 func buildMatchQuery(query string) string {
 	var terms []string
-	for _, t := range strings.Fields(query) {
-		t = strings.ReplaceAll(t, `"`, `""`)
-		if t == "" {
-			continue
+	words := strings.Fields(query)
+	for i, t := range words {
+		term := `"` + strings.ReplaceAll(t, `"`, `""`) + `"`
+		if i == len(words)-1 && utf8.RuneCountInString(t) >= minPrefixRunes {
+			term += "*"
 		}
-		terms = append(terms, `"`+t+`"`)
+		terms = append(terms, term)
 	}
 	return strings.Join(terms, " ")
 }
